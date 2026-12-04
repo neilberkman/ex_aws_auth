@@ -122,6 +122,45 @@ defmodule AWSAuth.ReqTest do
     assert authorization =~ "x-amz-security-token"
   end
 
+  test "signs and re-signs a SigV4a request with its region set", %{
+    credentials: credentials
+  } do
+    request =
+      Req.new(
+        adapter: CaptureAdapter,
+        url: "https://example.execute-api.us-east-1.amazonaws.com/items"
+      )
+      |> Req.Request.put_private(:capture_test_pid, self())
+      |> AWSReq.attach(
+        credentials: credentials,
+        service: "execute-api",
+        signature_version: :sigv4a,
+        region_set: "us-east-1,us-west-2"
+      )
+      |> run_and_capture_request()
+
+    assert Req.Request.get_header(request, "x-amz-region-set") == [
+             "us-east-1,us-west-2"
+           ]
+
+    assert [authorization] = Req.Request.get_header(request, "authorization")
+    assert authorization =~ "AWS4-ECDSA-P256-SHA256"
+    assert authorization =~ "/execute-api/aws4_request"
+    refute authorization =~ "/us-east-1/execute-api/aws4_request"
+    assert authorization =~ "x-amz-region-set"
+
+    signer = Keyword.fetch!(request.request_steps, :aws_sigv4)
+
+    resigned =
+      request
+      |> Req.Request.put_header("x-amz-region-set", "stale-region")
+      |> signer.()
+
+    assert Req.Request.get_header(resigned, "x-amz-region-set") == [
+             "us-east-1,us-west-2"
+           ]
+  end
+
   test "re-signs retries without carrying headers from the prior attempt", %{
     credentials: credentials
   } do

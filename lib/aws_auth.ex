@@ -1,6 +1,7 @@
 defmodule AWSAuth do
   @moduledoc """
-  Signs URLs or authentication headers for use with AWS requests.
+  Signs URLs or authentication headers for use with AWS requests using
+  Signature Version 4 or 4A.
 
   ## Usage
 
@@ -70,7 +71,7 @@ defmodule AWSAuth do
   end
 
   @doc """
-  Signs a URL using AWS Signature V4 with a Credentials struct.
+  Signs a URL using AWS Signature V4 or 4A with a Credentials struct.
 
   This is a convenience overload that accepts an `AWSAuth.Credentials` struct.
   The URL path is signed as it will appear on the wire, so pass it percent-encoded.
@@ -90,6 +91,8 @@ defmodule AWSAuth do
       * `:expires_in` - Expiration time in seconds for presigned URLs (default: 900, max: 604800)
       * `:uri_escape_path` - Enable/disable URI path escaping (default: `false` for S3-family services, `true` otherwise)
       * `:unsigned_headers` - List of header names to exclude from signing (default: `[]`)
+      * `:signature_version` - `:sigv4` (default) or `:sigv4a`
+      * `:region_set` - SigV4a region set string/list, including wildcards (defaults to the resolved region)
       * `:auth_scheme` - Authentication scheme (`:sigv4` or `:s3express_session`; when `:s3express_session`, emits `X-Amz-S3session-Token` instead of `X-Amz-Security-Token`, default: `:sigv4`)
 
   ## Examples
@@ -116,7 +119,14 @@ defmodule AWSAuth do
       [
         expires_in: Keyword.get(opts, :expires_in, 900),
         unsigned_headers: Keyword.get(opts, :unsigned_headers, [])
-      ] ++ Keyword.take(opts, [:uri_escape_path, :auth_scheme, :s3express_session])
+      ] ++
+        Keyword.take(opts, [
+          :uri_escape_path,
+          :auth_scheme,
+          :s3express_session,
+          :signature_version,
+          :region_set
+        ])
 
     sign_url(
       creds.access_key_id,
@@ -257,7 +267,7 @@ defmodule AWSAuth do
   end
 
   @doc """
-  Signs request headers using AWS Signature V4 with a Credentials struct.
+  Signs request headers using AWS Signature V4 or 4A with a Credentials struct.
 
   This is a convenience overload that accepts an `AWSAuth.Credentials` struct.
   The URL path is signed as it will appear on the wire, so pass it percent-encoded.
@@ -280,6 +290,8 @@ defmodule AWSAuth do
       * `:unsigned_headers` - List of header names to exclude from signing (default: `[]`)
       * `:uri_escape_path` - Enable/disable URI path escaping (default: `false` for S3-family services, `true` otherwise)
       * `:apply_checksum_header` - Include x-amz-content-sha256 header (default: `true`)
+      * `:signature_version` - `:sigv4` (default) or `:sigv4a`
+      * `:region_set` - SigV4a region set string/list, including wildcards (defaults to the resolved region)
       * `:auth_scheme` - Authentication scheme (`:sigv4` or `:s3express_session`; when `:s3express_session`, emits `x-amz-s3session-token` instead of `x-amz-security-token`, default: `:sigv4`)
 
   ## Return Formats
@@ -329,7 +341,14 @@ defmodule AWSAuth do
       [
         unsigned_headers: Keyword.get(opts, :unsigned_headers, []),
         apply_checksum_header: Keyword.get(opts, :apply_checksum_header, true)
-      ] ++ Keyword.take(opts, [:uri_escape_path, :auth_scheme, :s3express_session])
+      ] ++
+        Keyword.take(opts, [
+          :uri_escape_path,
+          :auth_scheme,
+          :s3express_session,
+          :signature_version,
+          :region_set
+        ])
 
     signed_headers =
       sign_authorization_header(

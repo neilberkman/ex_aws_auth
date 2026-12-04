@@ -1,7 +1,7 @@
 defmodule ExAWSAuth.MixProject do
   use Mix.Project
 
-  @version "1.6.0"
+  @version "1.7.0"
   @source_url "https://github.com/neilberkman/ex_aws_auth"
 
   def project do
@@ -47,7 +47,7 @@ defmodule ExAWSAuth.MixProject do
 
   defp description do
     """
-    AWS Signature Version 4 Signing Library - Community-maintained fork
+    AWS Signature Version 4 and 4A Signing Library - Community-maintained fork
     """
   end
 
@@ -77,7 +77,7 @@ defmodule ExAWSAuth.MixProject do
       ],
       groups_for_modules: [
         Core: [AWSAuth, AWSAuth.Credentials],
-        Streaming: [AWSAuth.EventStream],
+        Streaming: [AWSAuth.EventStream, AWSAuth.S3Chunked],
         Plugins: [AWSAuth.Req]
       ]
     ]

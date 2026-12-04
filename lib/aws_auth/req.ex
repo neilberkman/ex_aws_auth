@@ -45,6 +45,10 @@ if Code.ensure_loaded?(Req.Request) do
 
       * `:payload` - Force `:unsigned` or `:streaming_events` payload mode (optional)
 
+      * `:signature_version` - `:sigv4` (default) or `:sigv4a`
+
+      * `:region_set` - SigV4a region set string/list, including wildcards (defaults to the resolved region)
+
       * `:auth_scheme` - Authentication scheme (`:sigv4` or `:s3express_session`; when `:s3express_session`, emits `x-amz-s3session-token` instead of `x-amz-security-token`, optional, default: `:sigv4`)
 
     ## How it Works
@@ -73,6 +77,8 @@ if Code.ensure_loaded?(Req.Request) do
       :uri_escape_path,
       :apply_checksum_header,
       :payload,
+      :signature_version,
+      :region_set,
       :auth_scheme,
       :s3express_session
     ]
@@ -81,6 +87,7 @@ if Code.ensure_loaded?(Req.Request) do
       "authorization",
       "x-amz-content-sha256",
       "x-amz-date",
+      "x-amz-region-set",
       "x-amz-security-token",
       "x-amz-s3session-token"
     ]
@@ -110,6 +117,8 @@ if Code.ensure_loaded?(Req.Request) do
           :unsigned_headers,
           :uri_escape_path,
           :apply_checksum_header,
+          :signature_version,
+          :region_set,
           :auth_scheme,
           :s3express_session
         ])

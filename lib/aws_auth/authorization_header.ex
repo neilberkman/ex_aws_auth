@@ -33,6 +33,9 @@ defmodule AWSAuth.AuthorizationHeader do
     uri_escape_path = resolve_uri_escape_path(opts, service)
     apply_checksum_header = Keyword.get(opts, :apply_checksum_header, true)
 
+    signature_version =
+      opts |> Keyword.get(:signature_version, :sigv4) |> AWSAuth.Signature.normalize_version!()
+
     headers =
       headers
       |> AWSAuth.Utils.normalize_headers()
@@ -59,7 +62,9 @@ defmodule AWSAuth.AuthorizationHeader do
         headers
       end
 
-    hashed_payload = hashed_payload(payload)
+    headers = put_region_set(headers, signature_version, opts[:region_set], region)
+
+    hashed_payload = hashed_payload(payload, signature_version)
 
     headers =
       if apply_checksum_header do
@@ -78,7 +83,8 @@ defmodule AWSAuth.AuthorizationHeader do
 
     {to_sign, passthrough} = AWSAuth.Utils.split_unsigned_headers(headers, unsigned_headers)
 
-    scope = "#{date}/#{region}/#{service}/aws4_request"
+    scope = AWSAuth.Signature.credential_scope(signature_version, date, region, service)
+    algorithm = AWSAuth.Signature.algorithm(signature_version)
 
     string_to_sign =
       AWSAuth.Utils.build_canonical_request(
@@ -89,16 +95,23 @@ defmodule AWSAuth.AuthorizationHeader do
         hashed_payload,
         uri_escape_path
       )
-      |> AWSAuth.Utils.build_string_to_sign(amz_date, scope)
+      |> AWSAuth.Utils.build_string_to_sign(amz_date, scope, algorithm)
 
     signature =
-      AWSAuth.Utils.build_signing_key(secret_key, date, region, service)
-      |> AWSAuth.Utils.build_signature(string_to_sign)
+      AWSAuth.Signature.request_signature(
+        signature_version,
+        access_key,
+        secret_key,
+        date,
+        region,
+        service,
+        string_to_sign
+      )
 
     signed_headers = AWSAuth.Utils.signed_headers(to_sign)
 
     auth_header =
-      "AWS4-HMAC-SHA256 Credential=#{access_key}/#{scope},SignedHeaders=#{signed_headers},Signature=#{signature}"
+      "#{algorithm} Credential=#{access_key}/#{scope},SignedHeaders=#{signed_headers},Signature=#{signature}"
 
     to_sign
     |> Map.merge(passthrough)
@@ -113,7 +126,29 @@ defmodule AWSAuth.AuthorizationHeader do
     end
   end
 
-  defp hashed_payload(:unsigned), do: :unsigned
-  defp hashed_payload(:streaming_events), do: "STREAMING-AWS4-HMAC-SHA256-EVENTS"
-  defp hashed_payload(payload), do: AWSAuth.Utils.hash_sha256(payload)
+  defp put_region_set(headers, :sigv4, _region_set, _region), do: headers
+
+  defp put_region_set(headers, :sigv4a, region_set, region) do
+    Map.put(
+      headers,
+      "x-amz-region-set",
+      AWSAuth.Signature.normalize_region_set!(region_set, region)
+    )
+  end
+
+  defp hashed_payload(:unsigned, _signature_version), do: :unsigned
+
+  defp hashed_payload(:streaming_events, :sigv4), do: "STREAMING-AWS4-HMAC-SHA256-EVENTS"
+
+  defp hashed_payload(:streaming_events, :sigv4a) do
+    raise ArgumentError, "SigV4a event-stream signing is not supported"
+  end
+
+  defp hashed_payload(:streaming, signature_version),
+    do: AWSAuth.Signature.streaming_payload_value(signature_version, false)
+
+  defp hashed_payload(:streaming_trailer, signature_version),
+    do: AWSAuth.Signature.streaming_payload_value(signature_version, true)
+
+  defp hashed_payload(payload, _signature_version), do: AWSAuth.Utils.hash_sha256(payload)
 end
