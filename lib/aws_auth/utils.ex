@@ -325,9 +325,9 @@ defmodule AWSAuth.Utils do
     |> Enum.join(";")
   end
 
-  def build_string_to_sign(canonical_request, timestamp, scope) do
+  def build_string_to_sign(canonical_request, timestamp, scope, algorithm \\ "AWS4-HMAC-SHA256") do
     hashed_canonical_request = hash_sha256(canonical_request)
-    "AWS4-HMAC-SHA256\n#{timestamp}\n#{scope}\n#{hashed_canonical_request}"
+    "#{algorithm}\n#{timestamp}\n#{scope}\n#{hashed_canonical_request}"
   end
 
   def build_signing_key(secret_key, date, region, service) do

@@ -11,6 +11,7 @@ defmodule AWSAuth.QueryParameters do
     "x-amz-expires",
     "x-amz-signedheaders",
     "x-amz-signature",
+    "x-amz-region-set",
     "x-amz-security-token",
     "x-amz-s3session-token"
   ]
@@ -41,10 +42,14 @@ defmodule AWSAuth.QueryParameters do
     expires_in = opts |> Keyword.get(:expires_in, 900) |> normalize_expires_in!()
     uri_escape_path = resolve_uri_escape_path(opts, service)
 
+    signature_version =
+      opts |> Keyword.get(:signature_version, :sigv4) |> AWSAuth.Signature.normalize_version!()
+
     headers =
       headers
       |> AWSAuth.Utils.normalize_headers()
       |> Map.drop(["x-amz-security-token", "x-amz-s3session-token"])
+      |> drop_region_set_header(signature_version)
       |> Map.put_new("host", AWSAuth.Utils.host_header(uri))
 
     {to_sign, _passthrough} = AWSAuth.Utils.split_unsigned_headers(headers, unsigned_headers)
@@ -52,7 +57,8 @@ defmodule AWSAuth.QueryParameters do
     amz_date = AWSAuth.Utils.format_time(request_time)
     date = AWSAuth.Utils.format_date(request_time)
 
-    scope = "#{date}/#{region}/#{service}/aws4_request"
+    scope = AWSAuth.Signature.credential_scope(signature_version, date, region, service)
+    algorithm = AWSAuth.Signature.algorithm(signature_version)
 
     params =
       case uri.query do
@@ -69,11 +75,13 @@ defmodule AWSAuth.QueryParameters do
 
     params =
       params
-      |> put_param("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+      |> put_param("X-Amz-Algorithm", algorithm)
       |> put_param("X-Amz-Credential", "#{access_key}/#{scope}")
       |> put_param("X-Amz-Date", amz_date)
       |> put_param("X-Amz-Expires", to_string(expires_in))
       |> put_param("X-Amz-SignedHeaders", AWSAuth.Utils.signed_headers(to_sign))
+
+    params = put_region_set(params, signature_version, opts[:region_set], region)
 
     s3express_session =
       Keyword.get(opts, :auth_scheme) == :s3express_session or
@@ -105,11 +113,18 @@ defmodule AWSAuth.QueryParameters do
         hashed_payload,
         uri_escape_path
       )
-      |> AWSAuth.Utils.build_string_to_sign(amz_date, scope)
+      |> AWSAuth.Utils.build_string_to_sign(amz_date, scope, algorithm)
 
     signature =
-      AWSAuth.Utils.build_signing_key(secret_key, date, region, service)
-      |> AWSAuth.Utils.build_signature(string_to_sign)
+      AWSAuth.Signature.request_signature(
+        signature_version,
+        access_key,
+        secret_key,
+        date,
+        region,
+        service,
+        string_to_sign
+      )
 
     params = put_param(params, "X-Amz-Signature", signature)
     query_string = AWSAuth.Utils.canonical_query_string(params)
@@ -129,6 +144,16 @@ defmodule AWSAuth.QueryParameters do
   defp put_param(params, key, value) do
     [{key, value} | Enum.reject(params, fn {existing_key, _value} -> existing_key == key end)]
   end
+
+  defp put_region_set(params, :sigv4, _region_set, _region), do: params
+
+  defp put_region_set(params, :sigv4a, region_set, region) do
+    value = AWSAuth.Signature.normalize_region_set!(region_set, region)
+    put_param(params, "X-Amz-Region-Set", value)
+  end
+
+  defp drop_region_set_header(headers, :sigv4), do: headers
+  defp drop_region_set_header(headers, :sigv4a), do: Map.delete(headers, "x-amz-region-set")
 
   defp normalize_expires_in!(expires_in)
        when is_integer(expires_in) and expires_in >= 1 and expires_in <= 604_800, do: expires_in

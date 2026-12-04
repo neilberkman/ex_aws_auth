@@ -4,7 +4,7 @@
 [![Hexdocs.pm](https://img.shields.io/badge/docs-hexdocs.pm-purple)](https://hexdocs.pm/ex_aws_auth)
 [![CI](https://github.com/neilberkman/ex_aws_auth/actions/workflows/elixir.yml/badge.svg)](https://github.com/neilberkman/ex_aws_auth/actions)
 
-AWS Signature Version 4 signing library for Elixir. Small, focused, and easy to use.
+AWS Signature Version 4 and 4A signing library for Elixir. Small, focused, and easy to use.
 
 ## Features
 
@@ -14,7 +14,8 @@ AWS Signature Version 4 signing library for Elixir. Small, focused, and easy to 
 - **Flexible Output**: Choose between list, map, or Req-compatible header formats
 - **Smart Defaults**: Auto-detect service and region from AWS URLs
 - **Presigned URLs**: Configurable expiration times (15 min default, up to 7 days)
-- **Streaming Support**: Unsigned payload option for large file uploads
+- **SigV4a**: Asymmetric multi-region signing for headers and presigned URLs
+- **Streaming Support**: Unsigned payloads, signed S3 chunks, and signed checksum trailers
 - **Backward Compatible**: Maintains compatibility with the original `aws_auth` API
 
 ## Installation
@@ -24,7 +25,7 @@ Add `ex_aws_auth` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_aws_auth, "~> 1.6"},
+    {:ex_aws_auth, "~> 1.7"},
     {:req, "~> 0.7"}  # Optional, for Req plugin
   ]
 end
@@ -168,6 +169,78 @@ headers = AWSAuth.sign_authorization_header(
   payload: :unsigned
 )
 ```
+
+### Signature Version 4A
+
+SigV4a uses an ECDSA P-256 key derived from the AWS credentials and signs a
+region set rather than one region. This is useful for multi-region endpoints.
+Pass a comma-separated string, a list, or `"*"` as `:region_set`; it defaults
+to the resolved request region.
+
+```elixir
+headers = AWSAuth.sign_authorization_header(
+  creds,
+  "GET",
+  "https://example.amazonaws.com/resource",
+  "service",
+  signature_version: :sigv4a,
+  region_set: ["us-east-1", "us-west-2"]
+)
+
+signed_url = AWSAuth.sign_url(
+  creds,
+  "GET",
+  "https://example.amazonaws.com/resource",
+  "service",
+  signature_version: :sigv4a,
+  region_set: "*"
+)
+```
+
+SigV4a signatures are DER-encoded ECDSA signatures and are intentionally
+nondeterministic. Signing the same request more than once can produce different
+signature bytes, while every valid result verifies against the same derived
+public key.
+
+The Req plugin accepts the same `:signature_version` and `:region_set` options.
+
+### Signed S3 Chunked Uploads
+
+`AWSAuth.S3Chunked` signs the initial S3 request and each `aws-chunked` payload
+chunk. It supports both SigV4 and SigV4a and can append a signed S3 checksum
+trailer. The returned body is lazy and has a precomputed `content-length`.
+
+```elixir
+signed =
+  AWSAuth.S3Chunked.sign_request(
+    creds,
+    "PUT",
+    "https://bucket.s3.us-east-1.amazonaws.com/large-file.zip",
+    File.stream!(path, [], 64 * 1024),
+    decoded_content_length: File.stat!(path).size,
+    chunk_size: 64 * 1024
+  )
+
+Req.put!(signed.url, headers: signed.headers, body: signed.body)
+```
+
+To include a signed checksum trailer:
+
+```elixir
+signed =
+  AWSAuth.S3Chunked.sign_request(
+    creds,
+    "PUT",
+    url,
+    body_stream,
+    decoded_content_length: byte_count,
+    trailers: %{"x-amz-checksum-sha256" => base64_checksum}
+  )
+```
+
+For SigV4a streaming, also pass `signature_version: :sigv4a` and a
+`region_set`. Do not attach `AWSAuth.Req` to this request: `sign_request/5`
+has already signed the headers and owns the encoded body stream.
 
 ### Event Stream Signing (Bidirectional Streaming)
 

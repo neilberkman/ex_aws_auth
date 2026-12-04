@@ -1,3 +1,15 @@
+## [1.7.0] - 2026-12-03
+
+### Added
+
+- SigV4a (`AWS4-ECDSA-P256-SHA256`) header and presigned-URL signing, including
+  AWS-compatible P-256 key derivation, region sets, and Req plugin options.
+- `AWSAuth.S3Chunked` for lazy, fixed-length S3 `aws-chunked` uploads with
+  chained SigV4 or SigV4a payload signatures and optional signed checksum
+  trailers.
+
+---
+
 ## [1.6.0] - 2026-11-10
 
 ### Breaking
