@@ -1,0 +1,74 @@
+name: Publish to Hex
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Stage Hex release
+    runs-on: ubuntu-latest
+    environment: hex-release
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          elixir-version: "1.20.5"
+          otp-version: "29.1.2"
+
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Expected a v-prefixed SemVer tag, got: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          TAG_COMMIT=$(git rev-list -n 1 "$RELEASE_TAG")
+          HEAD_COMMIT=$(git rev-parse HEAD)
+
+          if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+            echo "$RELEASE_TAG does not point at the checked-out commit" >&2
+            exit 1
+          fi
+
+          git fetch origin main --no-tags
+
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "$RELEASE_TAG is not reachable from origin/main" >&2
+            exit 1
+          fi
+
+          PROJECT_VERSION=$(mix run --no-start --no-deps-check --no-compile \
+            -e 'IO.write(Mix.Project.config()[:version])')
+
+          if [ "$RELEASE_TAG" != "v$PROJECT_VERSION" ]; then
+            echo "$RELEASE_TAG does not match mix.exs version $PROJECT_VERSION" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Publish staged release with Workload Identity
+        run: mix hex.publish --yes --wait
