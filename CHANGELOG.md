@@ -1,3 +1,15 @@
+## Unreleased
+
+### Documentation
+
+- Clarified that AWS currently fixes access-key SigV4a, including SigV4a S3
+  chunk and trailer signing, to ECDSA P-256; distinguished it from SigV4's
+  HMAC-SHA256 and from hybrid post-quantum TLS and IAM Roles Anywhere ML-DSA;
+  documented S3 CloudTrail's `tlsDetails.keyExchange` as an operational check
+  for hybrid TLS adoption.
+
+---
+
 ## [1.9.0] - 2026-12-10
 
 ### Added
