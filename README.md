@@ -25,7 +25,7 @@ Add `ex_aws_auth` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_aws_auth, "~> 1.7"},
+    {:ex_aws_auth, "~> 1.8"},
     {:req, "~> 0.7"}  # Optional, for Req plugin
   ]
 end
@@ -173,9 +173,22 @@ headers = AWSAuth.sign_authorization_header(
 ### Signature Version 4A
 
 SigV4a uses an ECDSA P-256 key derived from the AWS credentials and signs a
-region set rather than one region. This is useful for multi-region endpoints.
-Pass a comma-separated string, a list, or `"*"` as `:region_set`; it defaults
-to the resolved request region.
+region set rather than one region. This is useful for multi-region endpoints
+such as S3 Multi-Region Access Points (`*.accesspoint.s3-global.amazonaws.com`).
+Pass a comma-separated string, a list, or `"*"` as `:region_set`.
+
+When `:region_set` is resolved for SigV4a (in both header and presigned URL
+signing), precedence is:
+
+1. Explicit `:region_set` option
+2. Existing canonicalized `x-amz-region-set` header if present
+3. `"*"` for S3 Multi-Region Access Point (`*.accesspoint.s3-global...`) hosts
+4. Resolved region (explicit `:region`, URL region, or `credentials.region`),
+   raising `ArgumentError` if none is available
+
+Because a caller-supplied `x-amz-region-set` participates in the signature,
+do not forward that header from an untrusted request. Set `:region_set`
+explicitly when application configuration must override incoming headers.
 
 ```elixir
 headers = AWSAuth.sign_authorization_header(
@@ -185,6 +198,15 @@ headers = AWSAuth.sign_authorization_header(
   "service",
   signature_version: :sigv4a,
   region_set: ["us-east-1", "us-west-2"]
+)
+
+# S3 Multi-Region Access Point defaults to region_set: "*" even without a region on credentials
+mrap_headers = AWSAuth.sign_authorization_header(
+  creds,
+  "GET",
+  "https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com/object",
+  "s3",
+  signature_version: :sigv4a
 )
 
 signed_url = AWSAuth.sign_url(
@@ -238,9 +260,18 @@ signed =
   )
 ```
 
-For SigV4a streaming, also pass `signature_version: :sigv4a` and a
-`region_set`. Do not attach `AWSAuth.Req` to this request: `sign_request/5`
-has already signed the headers and owns the encoded body stream.
+For SigV4a streaming, also pass `signature_version: :sigv4a` and (unless using
+an S3 Multi-Region Access Point, a caller `x-amz-region-set` header, or a
+resolved region) a `:region_set`.
+
+S3 requires every non-final chunk to be at least `8_192` bytes (8 KiB), while
+the final data chunk and terminating `0`-byte chunk may be smaller.
+`AWSAuth.S3Chunked` enforces `:chunk_size >= 8_192` by default; pass
+`allow_small_chunks: true` when targeting S3-compatible services that accept
+smaller non-final chunks.
+
+Do not attach `AWSAuth.Req` to this request: `sign_request/5` has already
+signed the headers and owns the encoded body stream.
 
 ### Event Stream Signing (Bidirectional Streaming)
 

@@ -1,31 +1,37 @@
+# Stages a Hex package and docs release on version tag pushes using Hex
+# Trusted Publishing (GitHub OIDC Workload Identity).
+#
+# The `hex-release` GitHub environment must restrict deployments to `v*` tags
+# (no branches) so OIDC tokens are only minted for tag refs matching the exact
+# tag built and published here.
 name: Publish to Hex
 
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing release tag to publish
-        required: true
-        type: string
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: hex-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Stage Hex release
+  verify:
+    name: Verify release tag
     runs-on: ubuntu-latest
-    environment: hex-release
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Check out release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
+          ref: ${{ github.sha }}
 
       - name: Set up Elixir
         uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
@@ -33,42 +39,142 @@ jobs:
           elixir-version: "1.20.5"
           otp-version: "29.1.2"
 
+      - name: Install the current Hex
+        run: mix local.hex --force
+
       - name: Validate release tag
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
 
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Expected a v-prefixed SemVer tag, got: $RELEASE_TAG" >&2
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] || [ "${GITHUB_REF}" != "refs/tags/${GITHUB_REF_NAME}" ]; then
+            echo "Release workflow must run on a tag ref, got ${GITHUB_REF_TYPE}: ${GITHUB_REF}" >&2
             exit 1
           fi
 
-          TAG_COMMIT=$(git rev-list -n 1 "$RELEASE_TAG")
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Expected a v-prefixed SemVer tag, got: ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+
+          TAG_COMMIT=$(git rev-list -n 1 "refs/tags/${GITHUB_REF_NAME}")
           HEAD_COMMIT=$(git rev-parse HEAD)
 
-          if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
-            echo "$RELEASE_TAG does not point at the checked-out commit" >&2
+          if [ "${HEAD_COMMIT}" != "${GITHUB_SHA}" ]; then
+            echo "Checked-out commit ${HEAD_COMMIT} does not match triggering commit ${GITHUB_SHA}" >&2
             exit 1
           fi
 
-          git fetch origin main --no-tags
+          if [ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]; then
+            echo "${GITHUB_REF_NAME} does not point at the checked-out commit" >&2
+            exit 1
+          fi
 
-          if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "$RELEASE_TAG is not reachable from origin/main" >&2
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "${GITHUB_REF_NAME} is not reachable from origin/main" >&2
             exit 1
           fi
 
           PROJECT_VERSION=$(mix run --no-start --no-deps-check --no-compile \
             -e 'IO.write(Mix.Project.config()[:version])')
 
-          if [ "$RELEASE_TAG" != "v$PROJECT_VERSION" ]; then
-            echo "$RELEASE_TAG does not match mix.exs version $PROJECT_VERSION" >&2
+          if [ "${GITHUB_REF_NAME}" != "v${PROJECT_VERSION}" ]; then
+            echo "${GITHUB_REF_NAME} does not match mix.exs version ${PROJECT_VERSION}" >&2
             exit 1
           fi
 
       - name: Install dependencies
-        run: mix deps.get
+        run: mix deps.get --check-locked
+
+      - name: Check formatting
+        run: mix format --check-formatted
+
+      - name: Compile test environment with warnings as errors
+        run: env MIX_ENV=test mix compile --warnings-as-errors
+
+      - name: Run Credo
+        run: mix credo --strict
+
+      - name: Run tests
+        run: mix test --trace
+
+      - name: Compile package and verify docs/tarball
+        run: |
+          MIX_ENV=dev mix compile --warnings-as-errors
+          mix docs --warnings-as-errors
+          mix hex.build
+
+  publish:
+    name: Stage Hex release
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: hex-release
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          elixir-version: "1.20.5"
+          otp-version: "29.1.2"
+
+      # Trusted publishing needs Hex 2.6 or later on OTP 27 or later.
+      - name: Install the current Hex
+        run: mix local.hex --force
+
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] || [ "${GITHUB_REF}" != "refs/tags/${GITHUB_REF_NAME}" ]; then
+            echo "Release workflow must run on a tag ref, got ${GITHUB_REF_TYPE}: ${GITHUB_REF}" >&2
+            exit 1
+          fi
+
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Expected a v-prefixed SemVer tag, got: ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+
+          TAG_COMMIT=$(git rev-list -n 1 "refs/tags/${GITHUB_REF_NAME}")
+          HEAD_COMMIT=$(git rev-parse HEAD)
+
+          if [ "${HEAD_COMMIT}" != "${GITHUB_SHA}" ]; then
+            echo "Checked-out commit ${HEAD_COMMIT} does not match triggering commit ${GITHUB_SHA}" >&2
+            exit 1
+          fi
+
+          if [ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]; then
+            echo "${GITHUB_REF_NAME} does not point at the checked-out commit" >&2
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "${GITHUB_REF_NAME} is not reachable from origin/main" >&2
+            exit 1
+          fi
+
+          PROJECT_VERSION=$(mix run --no-start --no-deps-check --no-compile \
+            -e 'IO.write(Mix.Project.config()[:version])')
+
+          if [ "${GITHUB_REF_NAME}" != "v${PROJECT_VERSION}" ]; then
+            echo "${GITHUB_REF_NAME} does not match mix.exs version ${PROJECT_VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: mix deps.get --only dev --check-locked
+
+      - name: Compile with warnings as errors
+        run: mix compile --warnings-as-errors
 
       - name: Publish staged release with Workload Identity
         run: mix hex.publish --yes --wait

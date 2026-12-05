@@ -362,4 +362,48 @@ defmodule AWSAuth.UtilsTest do
     assert AWSAuth.Utils.host_header(URI.parse("http://[::1]:4566/")) == "[::1]:4566"
     assert AWSAuth.Utils.host_header(URI.parse("http://[::1]/")) == "[::1]"
   end
+
+  test "s3_mrap_host?/1 recognizes S3 Multi-Region Access Point hosts only" do
+    assert AWSAuth.Utils.s3_mrap_host?("mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com")
+
+    assert AWSAuth.Utils.s3_mrap_host?(
+             "MFZWI23GNJVGW.MRAP.ACCESSPOINT.S3-GLOBAL.AMAZONAWS.COM:443"
+           )
+
+    assert AWSAuth.Utils.s3_mrap_host?(
+             "mfzwi23gnjvgw.mrap.accesspoint.s3-global.dualstack.amazonaws.com"
+           )
+
+    assert AWSAuth.Utils.s3_mrap_host?(
+             "mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com.cn"
+           )
+
+    assert AWSAuth.Utils.s3_mrap_host?("mfzwi23gnjvgw.mrap.accesspoint.s3-global.api.aws")
+
+    assert AWSAuth.Utils.s3_mrap_host?(
+             "mfzwi23gnjvgw.mrap.accesspoint.s3-global.api.amazonwebservices.com.cn"
+           )
+
+    assert AWSAuth.Utils.s3_mrap_host?(
+             "#{String.duplicate("a", 63)}.accesspoint.s3-global.api.aws"
+           )
+
+    refute AWSAuth.Utils.s3_mrap_host?(
+             "#{String.duplicate("a", 64)}.accesspoint.s3-global.api.aws"
+           )
+
+    refute AWSAuth.Utils.s3_mrap_host?("accesspoint.s3-global.amazonaws.com")
+    refute AWSAuth.Utils.s3_mrap_host?("s3-global.amazonaws.com")
+    refute AWSAuth.Utils.s3_mrap_host?("bucket.s3.us-east-1.amazonaws.com")
+    refute AWSAuth.Utils.s3_mrap_host?("bucket.s3-accelerate.amazonaws.com")
+    refute AWSAuth.Utils.s3_mrap_host?("mfzwi23gnjvgw.mrap.accesspoint.s3-global.example.com")
+    refute AWSAuth.Utils.s3_mrap_host?("bad host.accesspoint.s3-global.amazonaws.com")
+    refute AWSAuth.Utils.s3_mrap_host?("-bad.accesspoint.s3-global.amazonaws.com")
+    refute AWSAuth.Utils.s3_mrap_host?("bad-.accesspoint.s3-global.amazonaws.com")
+    refute AWSAuth.Utils.s3_mrap_host?("a..accesspoint.s3-global.amazonaws.com")
+    refute AWSAuth.Utils.s3_mrap_host?("api.aws")
+    refute AWSAuth.Utils.s3_mrap_host?("api.amazonwebservices.com.cn")
+    refute AWSAuth.Utils.s3_mrap_host?("mrap.accesspoint.s3-global.amazonaws.com.evil.com")
+    refute AWSAuth.Utils.s3_mrap_host?(nil)
+  end
 end

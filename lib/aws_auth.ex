@@ -87,12 +87,21 @@ defmodule AWSAuth do
       * `:headers` - Request headers (default: `%{}`)
       * `:payload` - Request body (default: `""`) or `:unsigned` for streaming
       * `:timestamp` - `NaiveDateTime` for signing (default: current time)
-      * `:region` - Override region (otherwise resolved from URL, then credentials, then `"us-east-1"`)
+      * `:region` - Override region. SigV4 otherwise resolves URL, credentials,
+        then `"us-east-1"`; SigV4a uses URL or credentials without inventing a
+        fallback region.
       * `:expires_in` - Expiration time in seconds for presigned URLs (default: 900, max: 604800)
       * `:uri_escape_path` - Enable/disable URI path escaping (default: `false` for S3-family services, `true` otherwise)
       * `:unsigned_headers` - List of header names to exclude from signing (default: `[]`)
       * `:signature_version` - `:sigv4` (default) or `:sigv4a`
-      * `:region_set` - SigV4a region set string/list, including wildcards (defaults to the resolved region)
+      * `:region_set` - SigV4a region set string/list, including wildcards.
+        Precedence: explicit `:region_set` option > existing canonicalized
+        `x-amz-region-set` header > `"*"` for S3 Multi-Region Access Point
+        (`*.accesspoint.s3-global...`) hosts > resolved region (explicit `:region`,
+        URL region, or `credentials.region`), raising `ArgumentError` if none is
+        available.
+        A caller-provided region-set header is trusted signing input; set this
+        option explicitly when application configuration must take precedence.
       * `:auth_scheme` - Authentication scheme (`:sigv4` or `:s3express_session`; when `:s3express_session`, emits `X-Amz-S3session-Token` instead of `X-Amz-Security-Token`, default: `:sigv4`)
 
   ## Examples
@@ -111,9 +120,12 @@ defmodule AWSAuth do
     payload = Keyword.get(opts, :payload, "")
     timestamp = Keyword.get(opts, :timestamp, current_time())
 
+    signature_version =
+      opts |> Keyword.get(:signature_version, :sigv4) |> AWSAuth.Signature.normalize_version!()
+
     {detected_service, _detected_region} = AWSAuth.Utils.parse_aws_url(url)
     service = resolve_service!(service || detected_service, url)
-    region = resolve_region(Keyword.get(opts, :region), url, creds)
+    region = resolve_signing_region(signature_version, Keyword.get(opts, :region), url, creds)
 
     query_opts =
       [
@@ -285,13 +297,22 @@ defmodule AWSAuth do
         uploads, or `:streaming_events` to seed an event-stream request
         (`x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-EVENTS`; see `AWSAuth.EventStream`)
       * `:timestamp` - `NaiveDateTime` for signing (default: current time)
-      * `:region` - Override region (otherwise resolved from URL, then credentials, then `"us-east-1"`)
+      * `:region` - Override region. SigV4 otherwise resolves URL, credentials,
+        then `"us-east-1"`; SigV4a uses URL or credentials without inventing a
+        fallback region.
       * `:return_format` - Return format (`:list`, `:map`, `:req`) (default: `:list`)
       * `:unsigned_headers` - List of header names to exclude from signing (default: `[]`)
       * `:uri_escape_path` - Enable/disable URI path escaping (default: `false` for S3-family services, `true` otherwise)
       * `:apply_checksum_header` - Include x-amz-content-sha256 header (default: `true`)
       * `:signature_version` - `:sigv4` (default) or `:sigv4a`
-      * `:region_set` - SigV4a region set string/list, including wildcards (defaults to the resolved region)
+      * `:region_set` - SigV4a region set string/list, including wildcards.
+        Precedence: explicit `:region_set` option > existing canonicalized
+        `x-amz-region-set` header > `"*"` for S3 Multi-Region Access Point
+        (`*.accesspoint.s3-global...`) hosts > resolved region (explicit `:region`,
+        URL region, or `credentials.region`), raising `ArgumentError` if none is
+        available.
+        A caller-provided region-set header is trusted signing input; set this
+        option explicitly when application configuration must take precedence.
       * `:auth_scheme` - Authentication scheme (`:sigv4` or `:s3express_session`; when `:s3express_session`, emits `x-amz-s3session-token` instead of `x-amz-security-token`, default: `:sigv4`)
 
   ## Return Formats
@@ -333,9 +354,12 @@ defmodule AWSAuth do
     timestamp = Keyword.get(opts, :timestamp, current_time())
     return_format = Keyword.get(opts, :return_format, :list)
 
+    signature_version =
+      opts |> Keyword.get(:signature_version, :sigv4) |> AWSAuth.Signature.normalize_version!()
+
     {detected_service, _detected_region} = AWSAuth.Utils.parse_aws_url(url)
     service = resolve_service!(service || detected_service, url)
-    region = resolve_region(Keyword.get(opts, :region), url, creds)
+    region = resolve_signing_region(signature_version, Keyword.get(opts, :region), url, creds)
 
     signing_opts =
       [
@@ -536,6 +560,25 @@ defmodule AWSAuth do
       opts
     )
   end
+
+  defp resolve_signing_region(:sigv4, explicit, url, credentials) do
+    resolve_region(explicit, url, credentials)
+  end
+
+  defp resolve_signing_region(:sigv4a, explicit, url, credentials) do
+    if not is_nil(explicit) and not is_binary(explicit) do
+      raise ArgumentError, ":region must be a string or nil, got: #{inspect(explicit)}"
+    end
+
+    {_detected_service, detected_region} = AWSAuth.Utils.parse_aws_url(to_string(url))
+    cred_region = if credentials, do: credentials.region
+
+    non_empty_region(explicit) || non_empty_region(detected_region) ||
+      non_empty_region(cred_region)
+  end
+
+  defp non_empty_region(region) when is_binary(region) and region != "", do: region
+  defp non_empty_region(_region), do: nil
 
   defp format_headers(headers, :list), do: headers
   defp format_headers(headers, :map), do: Map.new(headers)
