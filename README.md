@@ -177,6 +177,27 @@ region set rather than one region. This is useful for multi-region endpoints
 such as S3 Multi-Region Access Points (`*.accesspoint.s3-global.amazonaws.com`).
 Pass a comma-separated string, a list, or `"*"` as `:region_set`.
 
+AWS currently defines access-key SigV4a as
+[`AWS4-ECDSA-P256-SHA256`](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-authentication-methods.html).
+It is a classical P-256 signature, not a post-quantum algorithm, and a client
+cannot substitute another signature algorithm without a new AWS protocol.
+Ordinary SigV4 is separate: it uses `AWS4-HMAC-SHA256` and does not depend on
+P-256. Choose SigV4 when the target endpoint supports it and multi-region
+signing is not required; continue to use SigV4a where AWS requires it.
+
+The signature version also applies to S3 streaming. SigV4a chunk and trailer
+signatures inherit AWS's P-256 algorithm choice. Hybrid post-quantum TLS is an
+independent transport-layer protection; enabling it does not change the
+request-signing algorithm. AWS documents its current deployment status on its
+[post-quantum cryptography page](https://aws.amazon.com/security/post-quantum-cryptography/).
+For S3, CloudTrail management and data events expose the negotiated value as
+`tlsDetails.keyExchange`; operators can verify `X25519MLKEM768` use and find
+clients that still report a classical exchange. See AWS's
+[S3 PQ-TLS visibility announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-post-quantum-tls-aws-cloudtrail/).
+AWS's [`AWS4-X509-MLDSA` support for IAM Roles Anywhere](https://docs.aws.amazon.com/rolesanywhere/latest/userguide/authentication-sign-process.html)
+is a distinct, certificate-based authentication protocol and is not a drop-in
+replacement for access-key SigV4a.
+
 When `:region_set` is resolved for SigV4a (in both header and presigned URL
 signing), precedence is:
 
