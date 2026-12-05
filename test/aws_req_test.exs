@@ -161,6 +161,68 @@ defmodule AWSAuth.ReqTest do
            ]
   end
 
+  test "SigV4a rejects a non-string explicit region", %{credentials: credentials} do
+    assert_raise ArgumentError, ~r/:region must be a string or nil/, fn ->
+      Req.new(url: "https://b.s3.us-east-1.amazonaws.com/key")
+      |> AWSReq.attach(
+        credentials: credentials,
+        service: "s3",
+        signature_version: :sigv4a,
+        region: false
+      )
+      |> Req.Request.run_request()
+    end
+  end
+
+  test "SigV4a preserves caller x-amz-region-set header and defaults MRAP hosts to * without credential region",
+       %{credentials: credentials} do
+    creds_no_region = %{credentials | region: nil}
+    mrap_url = "https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com/key"
+
+    mrap_req =
+      Req.new(adapter: CaptureAdapter, url: mrap_url)
+      |> Req.Request.put_private(:capture_test_pid, self())
+      |> AWSReq.attach(credentials: creds_no_region, service: "s3", signature_version: :sigv4a)
+      |> run_and_capture_request()
+
+    assert Req.Request.get_header(mrap_req, "x-amz-region-set") == ["*"]
+
+    header_req =
+      Req.new(
+        adapter: CaptureAdapter,
+        url: mrap_url,
+        headers: %{"X-Amz-Region-Set" => "us-east-1, eu-west-1"}
+      )
+      |> Req.Request.put_private(:capture_test_pid, self())
+      |> AWSReq.attach(credentials: creds_no_region, service: "s3", signature_version: :sigv4a)
+      |> run_and_capture_request()
+
+    assert Req.Request.get_header(header_req, "x-amz-region-set") == ["us-east-1,eu-west-1"]
+
+    assert_raise ArgumentError, ~r/could not determine a SigV4a region set/, fn ->
+      Req.new(adapter: CaptureAdapter, url: "http://localhost:4566/bucket/key")
+      |> Req.Request.put_private(:capture_test_pid, self())
+      |> AWSReq.attach(credentials: creds_no_region, service: "s3", signature_version: :sigv4a)
+      |> Req.Request.run_request()
+    end
+  end
+
+  test "default SigV4 strips a caller x-amz-region-set header", %{credentials: credentials} do
+    request =
+      Req.new(
+        adapter: CaptureAdapter,
+        url: "https://s3.us-east-1.amazonaws.com/bucket/key",
+        headers: %{"x-amz-region-set" => "untrusted-region"}
+      )
+      |> Req.Request.put_private(:capture_test_pid, self())
+      |> AWSReq.attach(credentials: credentials, service: "s3")
+      |> run_and_capture_request()
+
+    assert Req.Request.get_header(request, "x-amz-region-set") == []
+    assert [authorization] = Req.Request.get_header(request, "authorization")
+    refute authorization =~ "x-amz-region-set"
+  end
+
   test "re-signs retries without carrying headers from the prior attempt", %{
     credentials: credentials
   } do
@@ -410,6 +472,64 @@ defmodule AWSAuth.ReqTest do
       assert [second_auth] = Req.Request.get_header(second_req, "authorization")
       assert second_auth =~ "/eu-west-1/s3/aws4_request"
       refute second_auth == first_auth
+    end
+
+    test "SigV4a redirects strip an untrusted region set and recompute it for trusted S3", %{
+      credentials: credentials
+    } do
+      untrusted_redirect = fn req ->
+        if req.url.host == "b.s3.us-east-1.amazonaws.com" do
+          Req.Response.new(status: 302)
+          |> Req.Response.put_header("location", "https://target.example/x")
+        else
+          Req.Response.new(status: 200)
+        end
+      end
+
+      Req.new(
+        adapter: CaptureAdapter,
+        url: "https://b.s3.us-east-1.amazonaws.com/key",
+        headers: %{"x-amz-region-set" => "caller-region"},
+        redirect_log_level: false
+      )
+      |> Req.Request.put_private(:capture_test_pid, self())
+      |> Req.Request.put_private(:capture_redirect_fun, untrusted_redirect)
+      |> AWSReq.attach(credentials: credentials, service: "s3", signature_version: :sigv4a)
+      |> Req.request!()
+
+      assert_receive {:captured_request, %{url: %URI{host: "b.s3.us-east-1.amazonaws.com"}}}
+      assert_receive {:captured_request, %{url: %URI{host: "target.example"}} = stripped_req}
+      assert Req.Request.get_header(stripped_req, "x-amz-region-set") == []
+
+      trusted_redirect = fn req ->
+        if req.url.host == "b.s3.us-east-1.amazonaws.com" do
+          Req.Response.new(status: 301)
+          |> Req.Response.put_header("location", "https://b.s3.eu-west-1.amazonaws.com/key")
+        else
+          Req.Response.new(status: 200)
+        end
+      end
+
+      Req.new(
+        adapter: CaptureAdapter,
+        url: "https://b.s3.us-east-1.amazonaws.com/key",
+        redirect_trusted: true,
+        redirect_log_level: false
+      )
+      |> Req.Request.put_private(:capture_test_pid, self())
+      |> Req.Request.put_private(:capture_redirect_fun, trusted_redirect)
+      |> AWSReq.attach(credentials: credentials, service: "s3", signature_version: :sigv4a)
+      |> Req.request!()
+
+      assert_receive {:captured_request,
+                      %{url: %URI{host: "b.s3.us-east-1.amazonaws.com"}} = first_req}
+
+      assert Req.Request.get_header(first_req, "x-amz-region-set") == ["us-east-1"]
+
+      assert_receive {:captured_request,
+                      %{url: %URI{host: "b.s3.eu-west-1.amazonaws.com"}} = second_req}
+
+      assert Req.Request.get_header(second_req, "x-amz-region-set") == ["eu-west-1"]
     end
 
     test "same-origin redirect re-signs without requiring redirect_trusted", %{

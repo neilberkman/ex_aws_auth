@@ -35,7 +35,6 @@ defmodule AWSAuth.QueryParameters do
     AWSAuth.Utils.validate_host!(uri)
 
     http_method = String.upcase(http_method)
-    region = String.downcase(region)
     service = to_string(service)
 
     unsigned_headers = Keyword.get(opts, :unsigned_headers, [])
@@ -45,12 +44,17 @@ defmodule AWSAuth.QueryParameters do
     signature_version =
       opts |> Keyword.get(:signature_version, :sigv4) |> AWSAuth.Signature.normalize_version!()
 
-    headers =
+    region = normalize_region(region, signature_version, uri)
+
+    normalized_headers =
       headers
       |> AWSAuth.Utils.normalize_headers()
       |> Map.drop(["x-amz-security-token", "x-amz-s3session-token"])
-      |> drop_region_set_header(signature_version)
       |> Map.put_new("host", AWSAuth.Utils.host_header(uri))
+
+    headers = drop_region_set_header(normalized_headers, signature_version)
+
+    AWSAuth.Utils.validate_required_signed_headers!(unsigned_headers, ["host"])
 
     {to_sign, _passthrough} = AWSAuth.Utils.split_unsigned_headers(headers, unsigned_headers)
 
@@ -81,7 +85,14 @@ defmodule AWSAuth.QueryParameters do
       |> put_param("X-Amz-Expires", to_string(expires_in))
       |> put_param("X-Amz-SignedHeaders", AWSAuth.Utils.signed_headers(to_sign))
 
-    params = put_region_set(params, signature_version, opts[:region_set], region)
+    params =
+      put_region_set(
+        params,
+        signature_version,
+        opts[:region_set],
+        normalized_headers,
+        region
+      )
 
     s3express_session =
       Keyword.get(opts, :auth_scheme) == :s3express_session or
@@ -145,10 +156,36 @@ defmodule AWSAuth.QueryParameters do
     [{key, value} | Enum.reject(params, fn {existing_key, _value} -> existing_key == key end)]
   end
 
-  defp put_region_set(params, :sigv4, _region_set, _region), do: params
+  defp normalize_region(region, :sigv4, _uri), do: String.downcase(region)
 
-  defp put_region_set(params, :sigv4a, region_set, region) do
-    value = AWSAuth.Signature.normalize_region_set!(region_set, region)
+  defp normalize_region(region, :sigv4a, _uri) when is_binary(region) and region != "",
+    do: String.downcase(region)
+
+  defp normalize_region(region, :sigv4a, uri) when is_nil(region) or region == "" do
+    case AWSAuth.Utils.parse_aws_url(URI.to_string(uri)) do
+      {_service, detected} when is_binary(detected) and detected != "" ->
+        String.downcase(detected)
+
+      _other ->
+        nil
+    end
+  end
+
+  defp normalize_region(region, :sigv4a, _uri) do
+    raise ArgumentError, ":region must be a string or nil, got: #{inspect(region)}"
+  end
+
+  defp put_region_set(params, :sigv4, _region_set, _normalized_headers, _region), do: params
+
+  defp put_region_set(params, :sigv4a, region_set, normalized_headers, region) do
+    value =
+      AWSAuth.Signature.resolve_region_set!(
+        region_set,
+        normalized_headers,
+        Map.get(normalized_headers, "host"),
+        region
+      )
+
     put_param(params, "X-Amz-Region-Set", value)
   end
 

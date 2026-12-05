@@ -27,6 +27,50 @@ defmodule AWSAuth.Utils do
   def s3_family?(_service), do: false
 
   @doc """
+  Returns `true` if `host` is an AWS S3 Multi-Region Access Point (MRAP)
+  endpoint hostname (`<alias>.accesspoint.s3-global...`).
+  """
+  def s3_mrap_host?(host) when is_binary(host) do
+    host =
+      host
+      |> strip_host_port()
+      |> String.downcase(:ascii)
+
+    case aws_endpoint_parts(String.split(host, ".")) do
+      {:ok, _partition, parts} -> mrap_endpoint_parts?(parts)
+      :error -> false
+    end
+  end
+
+  def s3_mrap_host?(_host), do: false
+
+  defp mrap_endpoint_parts?(parts) do
+    case Enum.reverse(parts) do
+      ["s3-global", "accesspoint", _alias_label | _rest] ->
+        Enum.all?(parts, &dns_label?/1)
+
+      ["dualstack", "s3-global", "accesspoint", _alias_label | _rest] ->
+        Enum.all?(parts, &dns_label?/1)
+
+      _other ->
+        false
+    end
+  end
+
+  defp dns_label?(label) do
+    byte_size(label) <= 63 and
+      Regex.match?(~r/\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\z/, label)
+  end
+
+  defp strip_host_port(host) do
+    if String.starts_with?(host, "[") do
+      host
+    else
+      Regex.replace(~r/:\d+\z/, host, "")
+    end
+  end
+
+  @doc """
   Normalizes caller headers into a map with lowercase (`:ascii`) keys and
   whitespace-normalized values.
 
@@ -136,6 +180,22 @@ defmodule AWSAuth.Utils do
       end)
 
     {Map.new(signable), Map.new(unsigned)}
+  end
+
+  @doc false
+  def validate_required_signed_headers!(unsigned_headers, required_headers)
+      when is_list(unsigned_headers) and is_list(required_headers) do
+    unsigned =
+      unsigned_headers
+      |> MapSet.new(&String.downcase(to_string(&1), :ascii))
+
+    case Enum.find(required_headers, &MapSet.member?(unsigned, &1)) do
+      nil ->
+        :ok
+
+      header ->
+        raise ArgumentError, "#{header} is required in the AWS signature and cannot be unsigned"
+    end
   end
 
   @doc """

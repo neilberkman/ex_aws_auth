@@ -83,46 +83,62 @@ defmodule AWSAuth.Signature do
   def stream_signature_length(:sigv4a), do: 144
 
   @doc false
-  def normalize_region_set!(nil, default_region), do: normalize_region_set!(default_region, nil)
+  def resolve_region_set!(explicit_region_set, normalized_headers, host, resolved_region) do
+    cond do
+      not is_nil(explicit_region_set) ->
+        normalize_region_set!(explicit_region_set, ":region_set")
 
-  def normalize_region_set!([], _default_region), do: invalid_region_set!([])
+      Map.has_key?(normalized_headers, "x-amz-region-set") ->
+        normalized_headers
+        |> Map.fetch!("x-amz-region-set")
+        |> normalize_region_set!("x-amz-region-set header")
 
-  def normalize_region_set!(regions, _default_region) when is_list(regions) do
-    regions
-    |> Enum.map_join(",", &normalize_region_entry!/1)
+      Utils.s3_mrap_host?(host) ->
+        "*"
+
+      is_binary(resolved_region) and resolved_region != "" ->
+        normalize_region_set!(resolved_region, ":region_set")
+
+      true ->
+        raise ArgumentError,
+              "could not determine a SigV4a region set; pass :region_set, " <>
+                "set an x-amz-region-set header, or provide a region"
+    end
   end
 
-  def normalize_region_set!(regions, _default_region) when is_binary(regions) do
-    if String.contains?(regions, ["\r", "\n"]) do
-      invalid_region_set!(regions)
-    end
+  @doc false
+  def normalize_region_set!(regions, source \\ ":region_set")
 
+  def normalize_region_set!([], source), do: invalid_region_set!([], source)
+
+  def normalize_region_set!(regions, source) when is_list(regions) do
+    Enum.map_join(regions, ",", &normalize_region_entry!(&1, source))
+  end
+
+  def normalize_region_set!(regions, source) when is_binary(regions) do
     regions
     |> String.split(",")
-    |> Enum.map_join(",", &normalize_region_entry!/1)
+    |> Enum.map_join(",", &normalize_region_entry!(&1, source))
   end
 
-  def normalize_region_set!(regions, _default_region), do: invalid_region_set!(regions)
+  def normalize_region_set!(regions, source), do: invalid_region_set!(regions, source)
 
-  defp normalize_region_entry!(region) do
-    original = region
-    region = to_string(original)
+  defp normalize_region_entry!(region, source) when is_binary(region) do
+    normalized = String.trim(region, " ")
 
-    if String.contains?(region, ["\r", "\n"]) do
-      invalid_region_set!(original)
-    end
+    invalid? =
+      normalized == "" or
+        Enum.any?(:binary.bin_to_list(normalized), fn byte ->
+          byte not in 0x21..0x7E or byte == ?,
+        end)
 
-    region = String.trim(region)
-
-    if region == "" or Regex.match?(~r/[[:space:]]/, region) do
-      invalid_region_set!(original)
-    else
-      region
-    end
+    if invalid?, do: invalid_region_set!(region, source), else: normalized
   end
 
-  defp invalid_region_set!(regions) do
+  defp normalize_region_entry!(region, source), do: invalid_region_set!(region, source)
+
+  defp invalid_region_set!(regions, source) do
     raise ArgumentError,
-          ":region_set must be a non-empty region string or list of regions, got: #{inspect(regions)}"
+          "#{source} must be a non-empty region string or list of regions, got: #{inspect(regions)}"
   end
 end

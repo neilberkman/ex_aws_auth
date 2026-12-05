@@ -30,6 +30,7 @@ defmodule AWSAuth.S3Chunked do
   alias AWSAuth.Utils
 
   @default_chunk_size 64 * 1024
+  @min_chunk_size 8 * 1024
   @empty_sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   @allowed_trailers ~w(
     x-amz-checksum-crc32
@@ -73,10 +74,22 @@ defmodule AWSAuth.S3Chunked do
     * `:service` - an S3-family signing name (default: detected from URL or `"s3"`)
     * `:timestamp` - signing time
     * `:decoded_content_length` - raw body length, required for streams
-    * `:chunk_size` - raw bytes per signed chunk (default: 64 KiB)
+    * `:chunk_size` - raw bytes per non-final signed chunk (default: `65_536` / 64 KiB).
+      S3 requires every non-final chunk to be at least `8_192` bytes (8 KiB);
+      smaller values raise `ArgumentError` unless `allow_small_chunks: true` is
+      set. The final data chunk (for bodies shorter than `:chunk_size` or the
+      trailing remainder) and the terminating `0`-byte chunk may always be
+      smaller than `8_192` bytes.
+    * `:allow_small_chunks` - set to `true` to allow `:chunk_size` values below
+      `8_192` bytes for S3-compatible services (default: `false`)
     * `:trailers` - map/list containing one or more supported S3 checksum trailers
     * `:signature_version` - `:sigv4` (default) or `:sigv4a`
-    * `:region_set` - SigV4a region set string/list, including wildcards
+    * `:region_set` - SigV4a region set string/list, including wildcards.
+      Precedence: explicit `:region_set` option > existing canonicalized
+      `x-amz-region-set` header > `"*"` for S3 Multi-Region Access Point hosts >
+      resolved region (raising `ArgumentError` if none is available).
+      A caller-provided region-set header is trusted signing input; pass this
+      option explicitly when application configuration must take precedence.
 
   The body raises if the enumerable produces a different number of raw bytes
   than `:decoded_content_length`.
@@ -92,6 +105,7 @@ defmodule AWSAuth.S3Chunked do
         :timestamp,
         :decoded_content_length,
         :chunk_size,
+        :allow_small_chunks,
         :trailers,
         :signature_version,
         :region_set
@@ -107,17 +121,31 @@ defmodule AWSAuth.S3Chunked do
             "S3 chunked signing requires an S3-family service, got: #{inspect(service)}"
     end
 
-    region =
-      opts
-      |> Keyword.get(:region)
-      |> AWSAuth.resolve_region(url, credentials)
-      |> String.downcase()
-
-    timestamp = opts |> Keyword.get(:timestamp, DateTime.utc_now()) |> to_naive()
-    chunk_size = normalize_chunk_size!(Keyword.get(opts, :chunk_size, @default_chunk_size))
-
     signature_version =
       opts |> Keyword.get(:signature_version, :sigv4) |> Signature.normalize_version!()
+
+    region =
+      case signature_version do
+        :sigv4 ->
+          opts
+          |> Keyword.get(:region)
+          |> AWSAuth.resolve_region(url, credentials)
+          |> String.downcase()
+
+        :sigv4a ->
+          Keyword.get(opts, :region)
+      end
+
+    timestamp = opts |> Keyword.get(:timestamp, DateTime.utc_now()) |> to_naive()
+
+    allow_small_chunks =
+      opts |> Keyword.get(:allow_small_chunks, false) |> normalize_allow_small_chunks!()
+
+    chunk_size =
+      normalize_chunk_size!(
+        Keyword.get(opts, :chunk_size, @default_chunk_size),
+        allow_small_chunks
+      )
 
     {source, decoded_content_length} =
       normalize_body!(body, Keyword.get(opts, :decoded_content_length))
@@ -129,14 +157,21 @@ defmodule AWSAuth.S3Chunked do
         decoded_content_length,
         chunk_size,
         signature_version,
-        trailers
+        trailers,
+        allow_small_chunks: allow_small_chunks
       )
+
+    headers_to_drop =
+      case signature_version do
+        :sigv4 -> @generated_signing_headers
+        :sigv4a -> List.delete(@generated_signing_headers, "x-amz-region-set")
+      end
 
     headers =
       opts
       |> Keyword.get(:headers, %{})
       |> Utils.normalize_headers()
-      |> Map.drop(@generated_signing_headers)
+      |> Map.drop(headers_to_drop)
       |> reject_transfer_encoding!()
       |> put_content_encoding()
       |> Map.put("content-length", to_string(content_length))
@@ -145,15 +180,16 @@ defmodule AWSAuth.S3Chunked do
 
     payload_mode = if map_size(trailers) == 0, do: :streaming, else: :streaming_trailer
 
-    signing_opts = [
-      headers: headers,
-      payload: payload_mode,
-      region: region,
-      timestamp: timestamp,
-      signature_version: signature_version,
-      region_set: Keyword.get(opts, :region_set),
-      return_format: :map
-    ]
+    signing_opts =
+      [
+        headers: headers,
+        payload: payload_mode,
+        timestamp: timestamp,
+        signature_version: signature_version,
+        return_format: :map
+      ]
+      |> maybe_put_opt(:region, region)
+      |> maybe_put_opt(:region_set, Keyword.get(opts, :region_set))
 
     signed_headers =
       AWSAuth.sign_authorization_header(
@@ -200,18 +236,30 @@ defmodule AWSAuth.S3Chunked do
 
   @doc """
   Returns the encoded body length for a deterministic signed stream.
+
+  Enforces S3's `8_192`-byte minimum `:chunk_size` unless `allow_small_chunks: true`
+  is passed in `opts`.
   """
   @spec encoded_content_length(
           non_neg_integer(),
           pos_integer(),
           signature_version(),
-          map() | list()
+          map() | list(),
+          keyword()
         ) :: non_neg_integer()
-  def encoded_content_length(decoded_length, chunk_size, signature_version, trailers \\ %{})
+  def encoded_content_length(
+        decoded_length,
+        chunk_size,
+        signature_version,
+        trailers \\ %{},
+        opts \\ []
+      )
 
-  def encoded_content_length(decoded_length, chunk_size, signature_version, trailers)
-      when is_integer(decoded_length) and decoded_length >= 0 do
-    chunk_size = normalize_chunk_size!(chunk_size)
+  def encoded_content_length(decoded_length, chunk_size, signature_version, trailers, opts)
+      when is_integer(decoded_length) and decoded_length >= 0 and is_list(opts) do
+    opts = Keyword.validate!(opts, allow_small_chunks: false)
+    allow_small_chunks = normalize_allow_small_chunks!(opts[:allow_small_chunks])
+    chunk_size = normalize_chunk_size!(chunk_size, allow_small_chunks)
     signature_version = Signature.normalize_version!(signature_version)
     trailers = normalize_trailers!(trailers)
     signature_length = Signature.stream_signature_length(signature_version)
@@ -242,7 +290,12 @@ defmodule AWSAuth.S3Chunked do
     full_length + remainder_length + final_length
   end
 
-  def encoded_content_length(decoded_length, _chunk_size, _signature_version, _trailers) do
+  def encoded_content_length(decoded_length, _chunk_size, _signature_version, _trailers, opts)
+      when is_integer(decoded_length) and decoded_length >= 0 do
+    raise ArgumentError, "opts must be a keyword list, got: #{inspect(opts)}"
+  end
+
+  def encoded_content_length(decoded_length, _chunk_size, _signature_version, _trailers, _opts) do
     raise ArgumentError,
           ":decoded_content_length must be a non-negative integer, got: #{inspect(decoded_length)}"
   end
@@ -326,7 +379,7 @@ defmodule AWSAuth.S3Chunked do
     wire_signature = Signature.wire_stream_signature(state.signature_version, signature)
 
     encoded =
-      Integer.to_string(byte_size(chunk), 16) <>
+      hex_chunk_size(byte_size(chunk)) <>
         ";chunk-signature=" <>
         wire_signature <>
         "\r\n" <>
@@ -382,12 +435,16 @@ defmodule AWSAuth.S3Chunked do
   defp split_full_chunks(data, _chunk_size, acc), do: {Enum.reverse(acc), data}
 
   defp encoded_chunk_length(chunk_length, signature_length) do
-    byte_size(Integer.to_string(chunk_length, 16)) +
+    byte_size(hex_chunk_size(chunk_length)) +
       byte_size(";chunk-signature=") +
       signature_length +
       byte_size("\r\n") +
       chunk_length +
       byte_size("\r\n")
+  end
+
+  defp hex_chunk_size(size) do
+    size |> Integer.to_string(16) |> String.downcase(:ascii)
   end
 
   defp normalize_body!(body, decoded_content_length) when is_binary(body) do
@@ -433,11 +490,26 @@ defmodule AWSAuth.S3Chunked do
           ":decoded_content_length must be a non-negative integer, got: #{inspect(length)}"
   end
 
-  defp normalize_chunk_size!(size) when is_integer(size) and size > 0, do: size
-
-  defp normalize_chunk_size!(size) do
+  defp normalize_chunk_size!(size, _allow_small_chunks) when not is_integer(size) or size <= 0 do
     raise ArgumentError, ":chunk_size must be a positive integer, got: #{inspect(size)}"
   end
+
+  defp normalize_chunk_size!(size, false) when size < @min_chunk_size do
+    raise ArgumentError,
+          ":chunk_size must be at least #{@min_chunk_size} bytes for S3 non-final chunks " <>
+            "(got: #{size}); pass allow_small_chunks: true for S3-compatible services"
+  end
+
+  defp normalize_chunk_size!(size, _allow_small_chunks), do: size
+
+  defp normalize_allow_small_chunks!(value) when is_boolean(value), do: value
+
+  defp normalize_allow_small_chunks!(value) do
+    raise ArgumentError, ":allow_small_chunks must be a boolean, got: #{inspect(value)}"
+  end
+
+  defp maybe_put_opt(opts, _key, nil), do: opts
+  defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)
 
   defp normalize_trailers!(nil), do: %{}
 

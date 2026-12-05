@@ -3,6 +3,7 @@ defmodule AWSAuth.S3ChunkedTest do
 
   alias AWSAuth.Credentials
   alias AWSAuth.S3Chunked
+  alias AWSAuth.Signature
   alias AWSAuth.SignatureV4a
   alias AWSAuth.Utils
 
@@ -11,11 +12,26 @@ defmodule AWSAuth.S3ChunkedTest do
     secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     region: "us-east-1"
   }
+  @credentials_no_region %{@credentials | region: nil}
   @timestamp ~N[2013-05-24 00:00:00]
   @url "https://s3.amazonaws.com/examplebucket/chunkObject.txt"
+  @mrap_url "https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com/examplebucket/chunkObject.txt"
   @empty_sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-  test "matches the AWS S3 signed streaming example" do
+  # Independent AWS CRT constants from awslabs/aws-c-auth/tests/test_chunked_signing.c
+  @crt_chunked_pub_key Base.decode16!(
+                         "04" <>
+                           "18b7d04643359f6ec270dcbab8dce6d169d66ddc9778c75cfb08dfdb701637ab" <>
+                           "fa36b35e4fe67e3112261d2e17a956ef85b06e44712d2850bcd3c2161e9993f2",
+                         case: :mixed
+                       )
+  @crt_chunk1_sha256 "bf718b6f653bebc184e1479f1935b8da974d701b893afcf49e701f3e2f9f9c5a"
+  @crt_chunk2_sha256 "2edc986847e209b4016e141a6dc8716d3207350f416969382d431539bf292e4a"
+  @crt_sigv4_final_chunk_sig "b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9"
+  @crt_trailer_canonical_hash "83d8f190334fb741bc8daf73c891689d320bd8017756bc730c540021ed48001f"
+  @crt_sigv4_trailer_sig "df5735bd9f3295cd9386572292562fefc93ba94e80a0a1ddcbd652c4e0a75e6c"
+
+  test "matches the AWS S3 docs and aws-c-auth SigV4 signed streaming example" do
     body = :binary.copy("a", 65 * 1024)
 
     signed =
@@ -43,13 +59,43 @@ defmodule AWSAuth.S3ChunkedTest do
         "400;chunk-signature=0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497\r\n" <>
         :binary.copy("a", 1024) <>
         "\r\n" <>
-        "0;chunk-signature=b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9\r\n\r\n"
+        "0;chunk-signature=#{@crt_sigv4_final_chunk_sig}\r\n\r\n"
 
     assert wire == expected
     assert byte_size(wire) == signed.content_length
   end
 
-  test "signs S3 checksum trailers with every transmitted request header" do
+  test "matches aws-c-auth SigV4 trailing header signing constant and full S3 checksum trailer chain" do
+    # Cross-check independent aws-c-auth test_chunked_signing.c trailer signature vector
+    crt_canonical_trailers = "first:1st\nsecond:2nd\nthird:3rd\n"
+    assert Utils.hash_sha256(crt_canonical_trailers) == @crt_trailer_canonical_hash
+
+    crt_signing_key =
+      Signature.stream_signing_material(
+        :sigv4,
+        @credentials.access_key_id,
+        @credentials.secret_access_key,
+        "20130524",
+        "us-east-1",
+        "s3"
+      )
+
+    crt_trailer_sts =
+      Enum.join(
+        [
+          Signature.trailer_algorithm(:sigv4),
+          "20130524T000000Z",
+          "20130524/us-east-1/s3/aws4_request",
+          @crt_sigv4_final_chunk_sig,
+          @crt_trailer_canonical_hash
+        ],
+        "\n"
+      )
+
+    assert Signature.stream_signature(:sigv4, crt_signing_key, crt_trailer_sts) ==
+             @crt_sigv4_trailer_sig
+
+    # End-to-end S3 checksum trailer upload matching independent HMAC-SHA256 chain
     signed =
       S3Chunked.sign_request(@credentials, "PUT", @url, :binary.copy("a", 65 * 1024),
         timestamp: @timestamp,
@@ -60,6 +106,7 @@ defmodule AWSAuth.S3ChunkedTest do
 
     assert signed.content_length == 66_946
     assert signed.headers["x-amz-trailer"] == "x-amz-checksum-crc32c"
+    assert signed.headers["x-amz-content-sha256"] == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
 
     assert signed.headers["authorization"] =~
              "SignedHeaders=content-encoding;content-length;host;x-amz-content-sha256;" <>
@@ -86,7 +133,325 @@ defmodule AWSAuth.S3ChunkedTest do
     assert byte_size(wire) == signed.content_length
   end
 
-  test "rechunks an enumerable independently of source item boundaries" do
+  test "SigV4a chunked upload verifies against aws-c-auth constants and public key" do
+    body = :binary.copy("a", 65 * 1024)
+
+    signed =
+      S3Chunked.sign_request(@credentials, "PUT", @url, body,
+        timestamp: @timestamp,
+        chunk_size: 64 * 1024,
+        headers: %{"x-amz-storage-class" => "REDUCED_REDUNDANCY"},
+        signature_version: :sigv4a,
+        region_set: "us-east-1"
+      )
+
+    assert signed.headers["x-amz-region-set"] == "us-east-1"
+
+    assert signed.headers["x-amz-content-sha256"] ==
+             "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD"
+
+    assert signed.headers["authorization"] =~
+             "Credential=AKIAIOSFODNN7EXAMPLE/20130524/s3/aws4_request"
+
+    request_signature = authorization_signature(signed.headers["authorization"])
+
+    canonical_request =
+      "PUT\n" <>
+        "/examplebucket/chunkObject.txt\n" <>
+        "\n" <>
+        "content-encoding:aws-chunked\n" <>
+        "content-length:#{signed.content_length}\n" <>
+        "host:s3.amazonaws.com\n" <>
+        "x-amz-content-sha256:STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD\n" <>
+        "x-amz-date:20130524T000000Z\n" <>
+        "x-amz-decoded-content-length:66560\n" <>
+        "x-amz-region-set:us-east-1\n" <>
+        "x-amz-storage-class:REDUCED_REDUNDANCY\n" <>
+        "\n" <>
+        "content-encoding;content-length;host;x-amz-content-sha256;x-amz-date;" <>
+        "x-amz-decoded-content-length;x-amz-region-set;x-amz-storage-class\n" <>
+        "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD"
+
+    request_sts =
+      Utils.build_string_to_sign(
+        canonical_request,
+        "20130524T000000Z",
+        "20130524/s3/aws4_request",
+        "AWS4-ECDSA-P256-SHA256"
+      )
+
+    assert SignatureV4a.verify(@crt_chunked_pub_key, request_sts, request_signature)
+
+    wire = signed.body |> Enum.to_list() |> IO.iodata_to_binary()
+    assert byte_size(wire) == signed.content_length
+
+    [chunk1_header, chunk1_body, chunk2_header, chunk2_body, final_header, "", ""] =
+      String.split(wire, "\r\n")
+
+    assert String.starts_with?(chunk1_header, "10000;chunk-signature=")
+    assert byte_size(chunk1_body) == 64 * 1024
+    assert String.starts_with?(chunk2_header, "400;chunk-signature=")
+    assert byte_size(chunk2_body) == 1024
+    assert String.starts_with?(final_header, "0;chunk-signature=")
+
+    chunk1_sig = wire_sigv4a_signature(chunk1_header)
+    chunk2_sig = wire_sigv4a_signature(chunk2_header)
+    final_sig = wire_sigv4a_signature(final_header)
+
+    assert_crt_sigv4a_chunk_sig(request_signature, @crt_chunk1_sha256, chunk1_sig)
+    assert_crt_sigv4a_chunk_sig(chunk1_sig, @crt_chunk2_sha256, chunk2_sig)
+    assert_crt_sigv4a_chunk_sig(chunk2_sig, @empty_sha256, final_sig)
+  end
+
+  test "SigV4a + trailer upload verifies full chain on MRAP host without credential region" do
+    body = :binary.copy("a", 65 * 1024)
+
+    signed =
+      S3Chunked.sign_request(@credentials_no_region, "PUT", @mrap_url, body,
+        timestamp: @timestamp,
+        chunk_size: 64 * 1024,
+        headers: %{"x-amz-storage-class" => "REDUCED_REDUNDANCY"},
+        trailers: %{"x-amz-checksum-crc32c" => "sOO8/Q=="},
+        signature_version: :sigv4a
+      )
+
+    assert signed.headers["x-amz-region-set"] == "*"
+
+    assert signed.headers["x-amz-content-sha256"] ==
+             "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER"
+
+    assert signed.headers["x-amz-trailer"] == "x-amz-checksum-crc32c"
+
+    request_signature = authorization_signature(signed.headers["authorization"])
+
+    canonical_request =
+      Utils.build_canonical_request(
+        "PUT",
+        "/examplebucket/chunkObject.txt",
+        [],
+        Map.delete(signed.headers, "authorization"),
+        "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER",
+        false
+      )
+
+    request_sts =
+      Utils.build_string_to_sign(
+        canonical_request,
+        "20130524T000000Z",
+        "20130524/s3/aws4_request",
+        "AWS4-ECDSA-P256-SHA256"
+      )
+
+    assert SignatureV4a.verify(@crt_chunked_pub_key, request_sts, request_signature)
+
+    wire = signed.body |> Enum.to_list() |> IO.iodata_to_binary()
+    assert byte_size(wire) == signed.content_length
+
+    [
+      chunk1_header,
+      _chunk1_body,
+      chunk2_header,
+      _chunk2_body,
+      final_header,
+      "x-amz-checksum-crc32c:sOO8/Q==",
+      "x-amz-trailer-signature:" <> padded_trailer_sig,
+      "",
+      ""
+    ] = String.split(wire, "\r\n")
+
+    assert byte_size(padded_trailer_sig) == 144
+    trailer_sig = String.trim_trailing(padded_trailer_sig, "*")
+
+    chunk1_sig = wire_sigv4a_signature(chunk1_header)
+    chunk2_sig = wire_sigv4a_signature(chunk2_header)
+    final_sig = wire_sigv4a_signature(final_header)
+
+    assert_crt_sigv4a_chunk_sig(request_signature, @crt_chunk1_sha256, chunk1_sig)
+    assert_crt_sigv4a_chunk_sig(chunk1_sig, @crt_chunk2_sha256, chunk2_sig)
+    assert_crt_sigv4a_chunk_sig(chunk2_sig, @empty_sha256, final_sig)
+
+    trailer_sts =
+      Enum.join(
+        [
+          "AWS4-ECDSA-P256-SHA256-TRAILER",
+          "20130524T000000Z",
+          "20130524/s3/aws4_request",
+          final_sig,
+          "1e376db7e1a34a8ef1c4bcee131a2d60a1cb62503747488624e10995f448d774"
+        ],
+        "\n"
+      )
+
+    assert SignatureV4a.verify(@crt_chunked_pub_key, trailer_sts, trailer_sig)
+  end
+
+  test "encodes chunk sizes whose hex contains a-f in lowercase for both SigV4 and SigV4a" do
+    # 0x2abc = 10_940 (>= 8192); 0x1ef = 495 (legal final chunk)
+    chunk_size = 0x2ABC
+    final_size = 0x1EF
+    chunk1_data = :binary.copy("a", chunk_size)
+    chunk2_data = :binary.copy("b", final_size)
+    body = chunk1_data <> chunk2_data
+
+    # SigV4
+    signed_v4 =
+      S3Chunked.sign_request(@credentials, "PUT", @url, body,
+        timestamp: @timestamp,
+        chunk_size: chunk_size
+      )
+
+    wire_v4 = signed_v4.body |> Enum.to_list() |> IO.iodata_to_binary()
+    assert byte_size(wire_v4) == signed_v4.content_length
+
+    [v4_h1, ^chunk1_data, v4_h2, ^chunk2_data, v4_h0, "", ""] = String.split(wire_v4, "\r\n")
+    assert String.starts_with?(v4_h1, "2abc;chunk-signature=")
+    assert String.starts_with?(v4_h2, "1ef;chunk-signature=")
+    assert String.starts_with?(v4_h0, "0;chunk-signature=")
+
+    # SigV4a
+    signed_v4a =
+      S3Chunked.sign_request(@credentials, "PUT", @url, body,
+        timestamp: @timestamp,
+        chunk_size: chunk_size,
+        signature_version: :sigv4a,
+        region_set: "*"
+      )
+
+    wire_v4a = signed_v4a.body |> Enum.to_list() |> IO.iodata_to_binary()
+    assert byte_size(wire_v4a) == signed_v4a.content_length
+
+    [v4a_h1, ^chunk1_data, v4a_h2, ^chunk2_data, v4a_h0, "", ""] = String.split(wire_v4a, "\r\n")
+    assert String.starts_with?(v4a_h1, "2abc;chunk-signature=")
+    assert String.starts_with?(v4a_h2, "1ef;chunk-signature=")
+    assert String.starts_with?(v4a_h0, "0;chunk-signature=")
+
+    req_sig = authorization_signature(signed_v4a.headers["authorization"])
+    sig1 = wire_sigv4a_signature(v4a_h1)
+    sig2 = wire_sigv4a_signature(v4a_h2)
+    sig0 = wire_sigv4a_signature(v4a_h0)
+
+    assert_crt_sigv4a_chunk_sig(req_sig, Utils.hash_sha256(chunk1_data), sig1)
+    assert_crt_sigv4a_chunk_sig(sig1, Utils.hash_sha256(chunk2_data), sig2)
+    assert_crt_sigv4a_chunk_sig(sig2, @empty_sha256, sig0)
+  end
+
+  test "enforces S3 8192-byte minimum chunk size while keeping final chunks legal and offering opt-out" do
+    # Rejects chunk_size < 8192 by default
+    for small_size <- [1, 4, 4096, 8191] do
+      assert_raise ArgumentError, ~r/at least 8192 bytes/, fn ->
+        S3Chunked.sign_request(@credentials, "PUT", @url, :binary.copy("a", 16 * 1024),
+          timestamp: @timestamp,
+          chunk_size: small_size
+        )
+      end
+
+      assert_raise ArgumentError, ~r/at least 8192 bytes/, fn ->
+        S3Chunked.encoded_content_length(16 * 1024, small_size, :sigv4)
+      end
+    end
+
+    # Exact 8192-byte minimum with 1-byte final chunk is legal
+    min_signed =
+      S3Chunked.sign_request(@credentials, "PUT", @url, :binary.copy("a", 8193),
+        timestamp: @timestamp,
+        chunk_size: 8192
+      )
+
+    min_wire = min_signed.body |> Enum.to_list() |> IO.iodata_to_binary()
+    assert byte_size(min_wire) == min_signed.content_length
+    [h1, b1, h2, b2, h0, "", ""] = String.split(min_wire, "\r\n")
+    assert String.starts_with?(h1, "2000;chunk-signature=")
+    assert byte_size(b1) == 8192
+    assert String.starts_with?(h2, "1;chunk-signature=")
+    assert b2 == "a"
+    assert String.starts_with?(h0, "0;chunk-signature=")
+
+    # Small single-chunk bodies and empty body remain legal with standard chunk_size (>= 8192)
+    for {payload, expected_hex} <- [
+          {"", nil},
+          {"hello", "5"},
+          {String.duplicate("x", 10), "a"},
+          {:binary.copy("z", 8191), "1fff"}
+        ] do
+      signed =
+        S3Chunked.sign_request(@credentials, "PUT", @url, payload,
+          timestamp: @timestamp,
+          chunk_size: 8192
+        )
+
+      wire = signed.body |> Enum.to_list() |> IO.iodata_to_binary()
+      assert byte_size(wire) == signed.content_length
+
+      if expected_hex do
+        assert String.starts_with?(wire, "#{expected_hex};chunk-signature=")
+      else
+        assert String.starts_with?(wire, "0;chunk-signature=")
+      end
+    end
+
+    # Explicit opt-out allows smaller chunk sizes for S3-compatible services
+    opted_out =
+      S3Chunked.sign_request(@credentials, "PUT", @url, "abcdefghij12",
+        timestamp: @timestamp,
+        chunk_size: 10,
+        allow_small_chunks: true
+      )
+
+    opted_wire = opted_out.body |> Enum.to_list() |> IO.iodata_to_binary()
+    assert byte_size(opted_wire) == opted_out.content_length
+
+    assert opted_out.content_length ==
+             S3Chunked.encoded_content_length(12, 10, :sigv4, %{}, allow_small_chunks: true)
+
+    assert String.starts_with?(opted_wire, "a;chunk-signature=")
+
+    # Non-positive chunk_size and non-boolean allow_small_chunks still raise
+    assert_raise ArgumentError, ~r/positive integer/, fn ->
+      S3Chunked.sign_request(@credentials, "PUT", @url, "abc",
+        chunk_size: 0,
+        allow_small_chunks: true
+      )
+    end
+
+    assert_raise ArgumentError, ~r/:allow_small_chunks must be a boolean/, fn ->
+      S3Chunked.sign_request(@credentials, "PUT", @url, "abc", allow_small_chunks: :yes)
+    end
+  end
+
+  test "preserves caller-supplied x-amz-region-set header in SigV4a chunked signing" do
+    signed =
+      S3Chunked.sign_request(@credentials_no_region, "PUT", @mrap_url, "hello",
+        timestamp: @timestamp,
+        headers: %{"X-Amz-Region-Set" => "us-east-1, us-west-2"},
+        signature_version: :sigv4a
+      )
+
+    assert signed.headers["x-amz-region-set"] == "us-east-1,us-west-2"
+  end
+
+  test "SigV4a chunked signing rejects a missing or invalid non-MRAP region" do
+    assert_raise ArgumentError, ~r/could not determine a SigV4a region set/, fn ->
+      S3Chunked.sign_request(
+        @credentials_no_region,
+        "PUT",
+        "https://example.com/key",
+        "hello",
+        timestamp: @timestamp,
+        service: "s3",
+        signature_version: :sigv4a
+      )
+    end
+
+    assert_raise ArgumentError, ~r/:region must be a string or nil/, fn ->
+      S3Chunked.sign_request(@credentials, "PUT", @url, "hello",
+        timestamp: @timestamp,
+        signature_version: :sigv4a,
+        region: false
+      )
+    end
+  end
+
+  test "rechunks an enumerable independently of source item boundaries with allow_small_chunks: true" do
     signed =
       S3Chunked.sign_request(
         @credentials,
@@ -95,7 +460,8 @@ defmodule AWSAuth.S3ChunkedTest do
         Stream.map(["a", "bc", "def"], & &1),
         timestamp: @timestamp,
         decoded_content_length: 6,
-        chunk_size: 4
+        chunk_size: 4,
+        allow_small_chunks: true
       )
 
     wire = signed.body |> Enum.to_list() |> IO.iodata_to_binary()
@@ -106,77 +472,6 @@ defmodule AWSAuth.S3ChunkedTest do
     assert String.starts_with?(Enum.at(lines, 0), "4;chunk-signature=")
     assert String.starts_with?(Enum.at(lines, 2), "2;chunk-signature=")
     assert String.starts_with?(Enum.at(lines, 4), "0;chunk-signature=")
-    assert byte_size(wire) == signed.content_length
-  end
-
-  test "SigV4a pads wire signatures to a fixed length and each signature verifies" do
-    credentials = %Credentials{
-      access_key_id: "AKIDEXAMPLE",
-      secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-      region: "us-east-1"
-    }
-
-    signed =
-      S3Chunked.sign_request(
-        credentials,
-        "PUT",
-        "https://s3.amazonaws.com/bucket/key",
-        "abcdef",
-        timestamp: ~N[2015-08-30 12:36:00],
-        chunk_size: 4,
-        signature_version: :sigv4a,
-        region_set: "*"
-      )
-
-    assert signed.headers["x-amz-region-set"] == "*"
-
-    assert signed.headers["x-amz-content-sha256"] ==
-             "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD"
-
-    assert signed.headers["authorization"] =~
-             "Credential=AKIDEXAMPLE/20150830/s3/aws4_request"
-
-    public_key =
-      SignatureV4a.derive_public_key(
-        credentials.access_key_id,
-        credentials.secret_access_key
-      )
-
-    headers_without_authorization = Map.delete(signed.headers, "authorization")
-
-    canonical_request =
-      Utils.build_canonical_request(
-        "PUT",
-        "/bucket/key",
-        [],
-        headers_without_authorization,
-        "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD",
-        false
-      )
-
-    request_string_to_sign =
-      Utils.build_string_to_sign(
-        canonical_request,
-        "20150830T123600Z",
-        "20150830/s3/aws4_request",
-        "AWS4-ECDSA-P256-SHA256"
-      )
-
-    request_signature = authorization_signature(signed.headers["authorization"])
-    assert SignatureV4a.verify(public_key, request_string_to_sign, request_signature)
-
-    wire = signed.body |> Enum.to_list() |> IO.iodata_to_binary()
-
-    [chunk1_header, "abcd", chunk2_header, "ef", final_header, "", ""] =
-      String.split(wire, "\r\n")
-
-    chunk1_signature = wire_signature(chunk1_header)
-    chunk2_signature = wire_signature(chunk2_header)
-    final_signature = wire_signature(final_header)
-
-    assert_stream_signature(public_key, request_signature, "abcd", chunk1_signature)
-    assert_stream_signature(public_key, chunk1_signature, "ef", chunk2_signature)
-    assert_stream_signature(public_key, chunk2_signature, "", final_signature)
     assert byte_size(wire) == signed.content_length
   end
 
@@ -234,26 +529,26 @@ defmodule AWSAuth.S3ChunkedTest do
     signature
   end
 
-  defp wire_signature(header) do
+  defp wire_sigv4a_signature(header) do
     [_, signature] = Regex.run(~r/^[0-9a-f]+;chunk-signature=([0-9a-f]+\**)$/, header)
     assert byte_size(signature) == 144
     String.trim_trailing(signature, "*")
   end
 
-  defp assert_stream_signature(public_key, previous_signature, chunk, signature) do
+  defp assert_crt_sigv4a_chunk_sig(previous_signature, chunk_sha256, signature) do
     string_to_sign =
       Enum.join(
         [
           "AWS4-ECDSA-P256-SHA256-PAYLOAD",
-          "20150830T123600Z",
-          "20150830/s3/aws4_request",
+          "20130524T000000Z",
+          "20130524/s3/aws4_request",
           previous_signature,
           @empty_sha256,
-          Utils.hash_sha256(chunk)
+          chunk_sha256
         ],
         "\n"
       )
 
-    assert SignatureV4a.verify(public_key, string_to_sign, signature)
+    assert SignatureV4a.verify(@crt_chunked_pub_key, string_to_sign, signature)
   end
 end

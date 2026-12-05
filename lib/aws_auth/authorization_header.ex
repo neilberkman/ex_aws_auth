@@ -26,7 +26,6 @@ defmodule AWSAuth.AuthorizationHeader do
       end
 
     http_method = String.upcase(http_method)
-    region = String.downcase(region)
     service = to_string(service)
 
     unsigned_headers = Keyword.get(opts, :unsigned_headers, [])
@@ -35,6 +34,8 @@ defmodule AWSAuth.AuthorizationHeader do
 
     signature_version =
       opts |> Keyword.get(:signature_version, :sigv4) |> AWSAuth.Signature.normalize_version!()
+
+    region = normalize_region(region, signature_version, uri)
 
     headers =
       headers
@@ -81,6 +82,8 @@ defmodule AWSAuth.AuthorizationHeader do
 
     headers = Map.put_new(headers, "x-amz-date", amz_date)
 
+    validate_required_signed_headers!(unsigned_headers, signature_version)
+
     {to_sign, passthrough} = AWSAuth.Utils.split_unsigned_headers(headers, unsigned_headers)
 
     scope = AWSAuth.Signature.credential_scope(signature_version, date, region, service)
@@ -126,14 +129,48 @@ defmodule AWSAuth.AuthorizationHeader do
     end
   end
 
+  defp validate_required_signed_headers!(unsigned_headers, :sigv4a) do
+    AWSAuth.Utils.validate_required_signed_headers!(
+      unsigned_headers,
+      ["host", "x-amz-date", "x-amz-region-set"]
+    )
+  end
+
+  defp validate_required_signed_headers!(unsigned_headers, :sigv4) do
+    AWSAuth.Utils.validate_required_signed_headers!(unsigned_headers, ["host", "x-amz-date"])
+  end
+
+  defp normalize_region(region, :sigv4, _uri), do: String.downcase(region)
+
+  defp normalize_region(region, :sigv4a, _uri) when is_binary(region) and region != "",
+    do: String.downcase(region)
+
+  defp normalize_region(region, :sigv4a, uri) when is_nil(region) or region == "" do
+    case AWSAuth.Utils.parse_aws_url(URI.to_string(uri)) do
+      {_service, detected} when is_binary(detected) and detected != "" ->
+        String.downcase(detected)
+
+      _other ->
+        nil
+    end
+  end
+
+  defp normalize_region(region, :sigv4a, _uri) do
+    raise ArgumentError, ":region must be a string or nil, got: #{inspect(region)}"
+  end
+
   defp put_region_set(headers, :sigv4, _region_set, _region), do: headers
 
   defp put_region_set(headers, :sigv4a, region_set, region) do
-    Map.put(
-      headers,
-      "x-amz-region-set",
-      AWSAuth.Signature.normalize_region_set!(region_set, region)
-    )
+    value =
+      AWSAuth.Signature.resolve_region_set!(
+        region_set,
+        headers,
+        Map.get(headers, "host"),
+        region
+      )
+
+    Map.put(headers, "x-amz-region-set", value)
   end
 
   defp hashed_payload(:unsigned, _signature_version), do: :unsigned

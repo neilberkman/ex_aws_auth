@@ -1,10 +1,10 @@
 if Code.ensure_loaded?(Req.Request) do
   defmodule AWSAuth.Req do
     @moduledoc """
-    Req plugin for AWS Signature V4 authentication.
+    Req plugin for AWS Signature V4 and V4A authentication.
 
     This module provides seamless integration between `ex_aws_auth` and the
-    `Req` HTTP client library. It automatically signs requests with AWS Signature V4
+    `Req` HTTP client library. It automatically signs requests with AWS Signature V4/4A
     without requiring manual header manipulation.
 
     ## Usage
@@ -47,7 +47,14 @@ if Code.ensure_loaded?(Req.Request) do
 
       * `:signature_version` - `:sigv4` (default) or `:sigv4a`
 
-      * `:region_set` - SigV4a region set string/list, including wildcards (defaults to the resolved region)
+      * `:region_set` - SigV4a region set string/list, including wildcards.
+        Precedence: explicit `:region_set` option > existing canonicalized
+        `x-amz-region-set` header > `"*"` for S3 Multi-Region Access Point
+        (`*.accesspoint.s3-global...`) hosts > resolved region (explicit `:region`,
+        URL region, or `credentials.region`), raising `ArgumentError` if none is
+        available.
+        A caller-provided region-set header is trusted signing input; set this
+        option explicitly when application configuration must take precedence.
 
       * `:auth_scheme` - Authentication scheme (`:sigv4` or `:s3express_session`; when `:s3express_session`, emits `x-amz-s3session-token` instead of `x-amz-security-token`, optional, default: `:sigv4`)
 
@@ -55,9 +62,13 @@ if Code.ensure_loaded?(Req.Request) do
 
     The plugin adds a request step that:
 
-    1. Resolves the signing region (`explicit :region` > URL > `credentials.region` > `"us-east-1"`)
-    2. Signs the request using AWS Signature V4
-    3. Tracks generated headers (`authorization`, `x-amz-date`, `x-amz-content-sha256`, `x-amz-security-token`, and `host` when not caller-supplied) so retries and trusted redirects re-sign cleanly
+    1. Resolves the signing region (`explicit :region` > URL >
+       `credentials.region`; SigV4 alone falls back to `"us-east-1"`)
+    2. Signs the request using AWS Signature V4 or V4A
+    3. Tracks generated headers (`authorization`, `x-amz-date`,
+       `x-amz-content-sha256`, `x-amz-security-token`,
+       `x-amz-s3session-token`, `x-amz-region-set` for SigV4a, and `host` when
+       not caller-supplied) so retries and trusted redirects re-sign cleanly
     4. On a cross-origin redirect, strips the signing headers, `host`, and every caller-supplied `x-amz-*` header and does not re-sign. With `redirect_trusted: true` on the request, a redirect to an `https` endpoint of the same AWS service (for example an S3 region redirect) is re-signed instead; a redirect to any other host, or to plain `http`, is still stripped. The endpoint is recognized from its hostname, so hosts that `AWSAuth` cannot map to a service (API Gateway, OpenSearch domains, Lambda function URLs, non-AWS S3-compatible servers) are never re-signed across origins.
 
     A streamed request body is signed as `UNSIGNED-PAYLOAD`. Over `https` this is
@@ -87,13 +98,12 @@ if Code.ensure_loaded?(Req.Request) do
       "authorization",
       "x-amz-content-sha256",
       "x-amz-date",
-      "x-amz-region-set",
       "x-amz-security-token",
       "x-amz-s3session-token"
     ]
 
     @doc """
-    Attaches AWS Signature V4 signing to a Req request.
+    Attaches AWS Signature V4/4A signing to a Req request.
 
     ## Parameters
 
@@ -165,10 +175,13 @@ if Code.ensure_loaded?(Req.Request) do
             @credential_headers ++ prev_generated
           end
 
-        caller_headers = drop_headers_case_insensitive(req.headers, names_to_drop)
+        caller_headers =
+          req.headers
+          |> drop_headers_case_insensitive(names_to_drop)
+          |> drop_sigv4_region_set(signing_opts)
+
         method = String.upcase(to_string(req.method))
         url = URI.to_string(req.url)
-        region = AWSAuth.resolve_region(explicit_region, url, credentials)
         payload = resolve_payload!(req.body, caller_headers, payload_opt, req.url.scheme)
 
         caller_header_names =
@@ -176,18 +189,21 @@ if Code.ensure_loaded?(Req.Request) do
           |> Map.keys()
           |> MapSet.new(&String.downcase(to_string(&1), :ascii))
 
+        base_opts =
+          [
+            headers: caller_headers,
+            payload: payload,
+            return_format: :req
+          ] ++
+            if(is_nil(explicit_region), do: [], else: [region: explicit_region])
+
         signed_headers =
           AWSAuth.sign_authorization_header(
             credentials,
             method,
             url,
             service,
-            [
-              headers: caller_headers,
-              payload: payload,
-              region: region,
-              return_format: :req
-            ] ++ signing_opts
+            base_opts ++ signing_opts
           )
 
         generated_names =
@@ -200,6 +216,16 @@ if Code.ensure_loaded?(Req.Request) do
         |> Req.Request.put_private(:aws_sigv4_origin, current_origin)
         |> Req.Request.put_private(:aws_sigv4_generated, generated_names)
       end
+    end
+
+    # Preserve the pre-SigV4a Req behavior for ordinary SigV4 requests: a
+    # region-set header has no SigV4 meaning and is removed instead of being
+    # signed and forwarded. SigV4a keeps it as deliberate caller input when an
+    # explicit :region_set option does not override it.
+    defp drop_sigv4_region_set(headers, signing_opts) do
+      if Keyword.get(signing_opts, :signature_version, :sigv4) == :sigv4,
+        do: drop_headers_case_insensitive(headers, ["x-amz-region-set"]),
+        else: headers
     end
 
     defp drop_headers_case_insensitive(headers, names_to_drop) do

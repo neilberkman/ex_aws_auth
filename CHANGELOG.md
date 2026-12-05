@@ -1,3 +1,55 @@
+## [1.8.0] - 2026-12-05
+
+### Added
+
+- SigV4a region-set resolution now follows explicit `:region_set`, a
+  caller-supplied `x-amz-region-set`, the `"*"` default for S3 Multi-Region
+  Access Point hosts, then an explicitly or implicitly resolved region.
+- S3 Multi-Region Access Point recognition covers the commercial, China,
+  dual-stack, and `api.aws` DNS suffixes without accepting suffix lookalikes.
+- Independent `aws-c-auth` vectors cover SigV4a key derivation, header and
+  query signing, and chained S3 chunk/trailer signing.
+
+### Changed
+
+- `AWSAuth.S3Chunked` enforces S3's 8-KiB minimum for non-final chunks by
+  default. `allow_small_chunks: true` retains compatibility with non-AWS S3
+  implementations that accept smaller chunks; final data and zero-length
+  chunks remain valid at any size.
+- S3 chunk-size lines use lowercase hexadecimal, matching AWS SDK output.
+- SigV4a no longer invents a `us-east-1` region set when no region is
+  available. Non-MRAP callers must supply `:region_set`, a valid region-set
+  header, or a region from the option, endpoint, or credentials.
+
+### Compatibility
+
+- Existing SigV4 signatures and credential scopes are unchanged. Under
+  SigV4a, a caller-provided `x-amz-region-set` is now signed and honored;
+  applications forwarding untrusted headers should set `:region_set`
+  explicitly so configuration wins.
+- S3 chunked signing now raises when a configured non-final `:chunk_size` is
+  below 8 KiB; non-AWS compatible services can retain the earlier behavior
+  with `allow_small_chunks: true`.
+- SigV4a signing now raises when a non-MRAP request has no explicit, endpoint,
+  credential, or header-derived region set instead of falling back to
+  `us-east-1`.
+
+### Security
+
+- Required SigV4/SigV4a headers (`host`, `x-amz-date`, and for SigV4a
+  `x-amz-region-set`) cannot be excluded through `:unsigned_headers`.
+- MRAP detection now requires valid DNS labels, preventing malformed
+  caller-overridden host values from selecting the global `"*"` region set.
+
+### Fixed
+
+- Region-set lists now require binary entries and reject embedded commas,
+  whitespace, and control bytes with a bounded `ArgumentError`.
+- `AWSAuth.Req` rejects a non-string explicit SigV4a `:region` consistently
+  instead of treating `false` as though the option were absent.
+
+---
+
 ## [1.7.0] - 2026-12-03
 
 ### Added
