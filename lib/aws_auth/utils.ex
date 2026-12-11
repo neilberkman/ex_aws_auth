@@ -793,39 +793,28 @@ defmodule AWSAuth.Utils do
   defp parse_regional_service([_first, _second | _rest] = parts, partition) do
     {leading, [region]} = Enum.split(parts, -1)
 
-    normalized_labels =
+    labels =
       leading
       |> Enum.reject(&(&1 in ["fips", "dualstack"]))
       |> Enum.map(&strip_fips/1)
 
-    case normalized_labels do
-      [single] ->
-        signing_name = AWSAuth.SigningNames.get(single, single)
-
-        if s3_family?(signing_name) or s3_reserved_label?(single) or s3_reserved_label?(region) do
-          {nil, nil}
-        else
-          {signing_name, normalize_region_label(region, signing_name, partition)}
-        end
-
-      multiple ->
-        prefix = Enum.join(multiple, ".")
-
-        case AWSAuth.SigningNames.fetch(prefix) do
-          {:ok, signing_name} ->
-            if s3_family?(signing_name) or s3_reserved_label?(region) do
-              {nil, nil}
-            else
-              {signing_name, normalize_region_label(region, signing_name, partition)}
-            end
-
-          :error ->
-            {nil, nil}
-        end
+    with {:ok, signing_name} <- regional_signing_name(labels),
+         false <- s3_family?(signing_name) or s3_reserved_label?(region) do
+      {signing_name, normalize_region_label(region, signing_name, partition)}
+    else
+      _ -> {nil, nil}
     end
   end
 
   defp parse_regional_service(_parts, _partition), do: {nil, nil}
+
+  defp regional_signing_name([single]) do
+    if s3_reserved_label?(single),
+      do: :error,
+      else: {:ok, AWSAuth.SigningNames.get(single, single)}
+  end
+
+  defp regional_signing_name(labels), do: AWSAuth.SigningNames.fetch(Enum.join(labels, "."))
 
   defp strip_fips(label), do: String.trim_trailing(label, "-fips")
 

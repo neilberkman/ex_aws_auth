@@ -128,36 +128,12 @@ defmodule AWSAuth.S3Chunked do
     Utils.validate_credentials!(credentials.access_key_id, credentials.secret_access_key)
     Utils.validate_session_token!(credentials.session_token)
 
-    {detected_service, _detected_region} = Utils.parse_aws_url(url)
-
-    service =
-      (Keyword.get(opts, :service) || detected_service || "s3")
-      |> to_string()
-      |> Utils.validate_signing_field!(:service)
-
-    if !Utils.s3_family?(service) do
-      raise ArgumentError,
-            "S3 chunked signing requires an S3-family service, got: #{inspect(service)}"
-    end
+    service = s3_service!(opts, url)
 
     signature_version =
       opts |> Keyword.get(:signature_version, :sigv4) |> Signature.normalize_version!()
 
-    region =
-      case signature_version do
-        :sigv4 ->
-          opts
-          |> Keyword.get(:region)
-          |> AWSAuth.resolve_region(url, credentials)
-          |> Utils.validate_signing_field!(:region)
-          |> String.downcase()
-
-        :sigv4a ->
-          case Keyword.get(opts, :region) do
-            r when is_binary(r) and r != "" -> Utils.validate_signing_field!(r, :region)
-            other -> other
-          end
-      end
+    region = signing_region(signature_version, opts, url, credentials)
 
     timestamp = opts |> Keyword.get(:timestamp, DateTime.utc_now()) |> to_naive()
 
@@ -184,11 +160,7 @@ defmodule AWSAuth.S3Chunked do
         allow_small_chunks: allow_small_chunks
       )
 
-    headers_to_drop =
-      case signature_version do
-        :sigv4 -> @generated_signing_headers
-        :sigv4a -> List.delete(@generated_signing_headers, "x-amz-region-set")
-      end
+    headers_to_drop = generated_headers_to_drop(signature_version)
 
     headers =
       opts
@@ -266,6 +238,45 @@ defmodule AWSAuth.S3Chunked do
   def sign_request(%Credentials{}, _http_method, _url, _body, _opts) do
     raise ArgumentError, "expected options to be a keyword list"
   end
+
+  defp s3_service!(opts, url) do
+    {detected_service, _detected_region} = Utils.parse_aws_url(url)
+
+    service =
+      (Keyword.get(opts, :service) || detected_service || "s3")
+      |> to_string()
+      |> Utils.validate_signing_field!(:service)
+
+    if !Utils.s3_family?(service) do
+      raise ArgumentError,
+            "S3 chunked signing requires an S3-family service, got: #{inspect(service)}"
+    end
+
+    service
+  end
+
+  defp signing_region(:sigv4, opts, url, credentials) do
+    opts
+    |> Keyword.get(:region)
+    |> AWSAuth.resolve_region(url, credentials)
+    |> Utils.validate_signing_field!(:region)
+    |> String.downcase()
+  end
+
+  defp signing_region(:sigv4a, opts, _url, _credentials) do
+    case Keyword.get(opts, :region) do
+      region when is_binary(region) and region != "" ->
+        Utils.validate_signing_field!(region, :region)
+
+      other ->
+        other
+    end
+  end
+
+  defp generated_headers_to_drop(:sigv4), do: @generated_signing_headers
+
+  defp generated_headers_to_drop(:sigv4a),
+    do: List.delete(@generated_signing_headers, "x-amz-region-set")
 
   @doc """
   Returns the encoded body length for a deterministic signed stream.
