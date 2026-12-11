@@ -93,7 +93,7 @@ defmodule AWSAuth.EventStream do
       "29ef82c39850abdcc65f9d6046f3e437e385112b80b7f17b31ba33a7da3cc8af"
   """
   def sign_event(
-        %Credentials{} = credentials,
+        credentials,
         service,
         prior_signature,
         header_bytes,
@@ -101,10 +101,25 @@ defmodule AWSAuth.EventStream do
         request_time,
         opts \\ []
       )
+
+  def sign_event(
+        %Credentials{} = credentials,
+        service,
+        prior_signature,
+        header_bytes,
+        payload,
+        request_time,
+        opts
+      )
       when is_binary(prior_signature) and is_binary(header_bytes) do
     Utils.validate_secret_key!(credentials.secret_access_key)
-    region = (opts[:region] || credentials.region || "us-east-1") |> String.downcase()
-    service = to_string(service)
+
+    region =
+      (opts[:region] || credentials.region || "us-east-1")
+      |> Utils.validate_signing_field!(:region)
+      |> String.downcase()
+
+    service = service |> to_string() |> Utils.validate_signing_field!(:service)
 
     naive = to_naive(request_time)
     amz_date = Utils.format_time(naive)
@@ -132,6 +147,19 @@ defmodule AWSAuth.EventStream do
     if opts[:raw], do: signature, else: Utils.bytes_to_string(signature)
   end
 
+  def sign_event(
+        credentials,
+        _service,
+        _prior_signature,
+        _header_bytes,
+        _payload,
+        _request_time,
+        _opts
+      )
+      when not is_struct(credentials, Credentials) do
+    raise ArgumentError, "expected credentials to be an %AWSAuth.Credentials{} struct"
+  end
+
   @doc """
   Signs an event and frames it as a wire-ready event stream message.
 
@@ -145,13 +173,15 @@ defmodule AWSAuth.EventStream do
 
   Accepts the same options as `sign_event/7` (except `:raw`).
   """
+  def sign_message(credentials, service, prior_signature, payload, request_time, opts \\ [])
+
   def sign_message(
         %Credentials{} = credentials,
         service,
         prior_signature,
         payload,
         request_time,
-        opts \\ []
+        opts
       ) do
     date_header = encode_timestamp_header(":date", request_time)
 
@@ -168,6 +198,10 @@ defmodule AWSAuth.EventStream do
 
     headers = date_header <> encode_byte_array_header(":chunk-signature", raw_signature)
     {encode_message(headers, payload), Utils.bytes_to_string(raw_signature)}
+  end
+
+  def sign_message(_credentials, _service, _prior_signature, _payload, _request_time, _opts) do
+    raise ArgumentError, "expected credentials to be an %AWSAuth.Credentials{} struct"
   end
 
   @doc """

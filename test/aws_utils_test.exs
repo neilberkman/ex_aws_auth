@@ -132,6 +132,22 @@ defmodule AWSAuth.UtilsTest do
     assert normalized == headers
   end
 
+  test "normalize_header_values/1 folds SP and HTAB runs and refuses C0 control bytes and DEL" do
+    assert AWSAuth.Utils.normalize_header_values(%{"x-test" => " \t a \t  b \t "}) == %{
+             "x-test" => "a b"
+           }
+
+    for bad <- ["a\r\nb", "a\nb", "a\fb", "a\vb", <<"a", 0, "b">>, <<"a", 0x7F, "b">>] do
+      error =
+        assert_raise ArgumentError, fn ->
+          AWSAuth.Utils.normalize_header_values(%{"x-test" => bad})
+        end
+
+      assert Exception.message(error) =~ "x-test"
+      refute Exception.message(error) =~ bad
+    end
+  end
+
   test "validate_query_params/1 accepts valid parameters" do
     params = %{"key1" => "value1", "key2" => 123, "key3" => 1.5}
     assert AWSAuth.Utils.validate_query_params(params) == params
@@ -215,6 +231,95 @@ defmodule AWSAuth.UtilsTest do
     assert AWSAuth.Utils.parse_aws_url(
              "https://bucket.s3express-fips-use1-az1.dualstack.us-east-1.amazonaws.com"
            ) == {"s3express", "us-east-1"}
+  end
+
+  test "parse_aws_url/1 rejects non-S3 hosts containing s3 or s3express labels" do
+    for url <- [
+          "https://s3express-x-1234567890.us-east-1.elb.amazonaws.com/obj",
+          "https://s3.foo.s3-website-us-east-1.amazonaws.com/obj",
+          "https://s3.abcdefghijkl.us-east-1.rds.amazonaws.com:5432/obj",
+          "https://s3.s3-website-us-east-1.amazonaws.com/obj",
+          "https://s3-fips.us-east-1.elb.amazonaws.com/obj",
+          "https://s3.elb.amazonaws.com/obj",
+          "https://bucket.s3-website.us-east-1.amazonaws.com/obj",
+          "https://bucket.s3-website-us-east-1.amazonaws.com/obj",
+          "https://s3express-notaz.us-east-1.amazonaws.com/obj",
+          "https://a.b.s3express-use1-az4.us-east-1.amazonaws.com/obj",
+          "https://a.b.s3-accesspoint.us-east-1.amazonaws.com/obj",
+          "https://accesspoint.s3-global.amazonaws.com/obj",
+          "https://s3-global.amazonaws.com/obj",
+          "https://s3-accelerate.amazonaws.com/obj",
+          "https://bucket.s3.us-west-2.amazonaws.com.evil.example/obj"
+        ] do
+      assert AWSAuth.Utils.parse_aws_url(url) == {nil, nil}, "expected {nil, nil} for #{url}"
+    end
+  end
+
+  test "parse_aws_url/1 recognizes the documented S3 endpoint forms across supported partitions" do
+    cases = [
+      # Virtual-hosted and path-style regional
+      {"https://bucket.s3.us-west-2.amazonaws.com/k", {"s3", "us-west-2"}},
+      {"https://s3.us-west-2.amazonaws.com/bucket/k", {"s3", "us-west-2"}},
+      {"https://bucket.s3.us-gov-west-1.amazonaws.com/k", {"s3", "us-gov-west-1"}},
+      {"https://bucket.s3.eusc-de-east-1.amazonaws.com/k", {"s3", "eusc-de-east-1"}},
+      # Legacy global and legacy hyphenated regional
+      {"https://s3.amazonaws.com/bucket/k", {"s3", "us-east-1"}},
+      {"https://bucket.s3.amazonaws.com/k", {"s3", "us-east-1"}},
+      {"https://s3-external-1.amazonaws.com/bucket/k", {"s3", "us-east-1"}},
+      {"https://bucket.s3-external-1.amazonaws.com/k", {"s3", "us-east-1"}},
+      {"https://bucket.s3-us-west-2.amazonaws.com/k", {"s3", "us-west-2"}},
+      {"https://s3-us-west-2.amazonaws.com/bucket/k", {"s3", "us-west-2"}},
+      # Dualstack and FIPS
+      {"https://s3.dualstack.us-west-2.amazonaws.com/bucket/k", {"s3", "us-west-2"}},
+      {"https://bucket.s3.dualstack.us-west-2.amazonaws.com/k", {"s3", "us-west-2"}},
+      {"https://s3-fips.us-west-2.amazonaws.com/bucket/k", {"s3", "us-west-2"}},
+      {"https://bucket.s3-fips.us-west-2.amazonaws.com/k", {"s3", "us-west-2"}},
+      {"https://s3-fips.dualstack.us-west-2.amazonaws.com/bucket/k", {"s3", "us-west-2"}},
+      {"https://bucket.s3.fips.us-west-2.amazonaws.com/k", {"s3", "us-west-2"}},
+      {"https://bucket.s3.fips.dualstack.us-west-2.amazonaws.com/k", {"s3", "us-west-2"}},
+      {"https://s3-fips.aws-global.amazonaws.com/bucket/k", {"s3", "us-east-1"}},
+      # Transfer acceleration
+      {"https://bucket.s3-accelerate.amazonaws.com/k", {"s3", nil}},
+      {"https://bucket.s3-accelerate.dualstack.amazonaws.com/k", {"s3", nil}},
+      # Access points and control
+      {"https://ap-123456789012.s3-accesspoint.us-east-1.amazonaws.com/k", {"s3", "us-east-1"}},
+      {"https://ap-123456789012.s3-accesspoint.dualstack.us-east-1.amazonaws.com/k",
+       {"s3", "us-east-1"}},
+      {"https://ap-123456789012.s3-accesspoint-fips.dualstack.us-west-2.amazonaws.com/k",
+       {"s3", "us-west-2"}},
+      {"https://123456789012.s3-control.us-east-1.amazonaws.com/v20180820/jobs",
+       {"s3", "us-east-1"}},
+      # MRAP
+      {"https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com/k", {"s3", nil}},
+      {"https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.dualstack.amazonaws.com/k", {"s3", nil}},
+      {"https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com.cn/k", {"s3", nil}},
+      {"https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.api.aws/k", {"s3", nil}},
+      {"https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.api.amazonwebservices.com.cn/k",
+       {"s3", nil}},
+      # S3 Express zonal and regional control
+      {"https://b--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/k",
+       {"s3express", "us-east-1"}},
+      {"https://s3express-use1-az4.us-east-1.amazonaws.com/", {"s3express", "us-east-1"}},
+      {"https://b--use1-az4--x-s3.s3express-fips-use1-az4.dualstack.us-east-1.amazonaws.com/k",
+       {"s3express", "us-east-1"}},
+      {"https://s3express-control.us-east-1.amazonaws.com/", {"s3express", "us-east-1"}},
+      {"https://s3express-control-fips.dualstack.us-east-1.amazonaws.com/",
+       {"s3express", "us-east-1"}},
+      # S3 Outposts and Object Lambda
+      {"https://myap-123456789012.op-0123456789abcdef0.s3-outposts.us-east-1.amazonaws.com/k",
+       {"s3-outposts", "us-east-1"}},
+      {"https://olap-123456789012.s3-object-lambda.us-west-2.amazonaws.com/k",
+       {"s3-object-lambda", "us-west-2"}},
+      # Partition suffixes
+      {"https://bucket.s3.cn-north-1.amazonaws.com.cn/k", {"s3", "cn-north-1"}},
+      {"https://bucket.s3.us-west-2.api.aws/k", {"s3", "us-west-2"}},
+      {"https://bucket.s3.cn-northwest-1.api.amazonwebservices.com.cn/k",
+       {"s3", "cn-northwest-1"}}
+    ]
+
+    for {url, expected} <- cases do
+      assert AWSAuth.Utils.parse_aws_url(url) == expected, "mismatch for #{url}"
+    end
   end
 
   test "parse_aws_url/1 uses botocore endpoint-prefix table and strips -fips" do

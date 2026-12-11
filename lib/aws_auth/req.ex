@@ -35,7 +35,12 @@ if Code.ensure_loaded?(Req.Request) do
 
       * `:service` - (required) AWS service name (e.g., "s3", "bedrock", "lambda")
 
-      * `:region` - AWS region (optional; overrides URL and credentials region)
+      * `:region` - AWS region (optional; overrides URL and credentials region).
+        When set explicitly, this region also wins over the target endpoint's
+        region on a cross-region redirect under `redirect_trusted: true`, so the
+        re-signed request keeps the configured region scope and fails signature
+        verification at the destination server. Leave `:region` unset when
+        cross-region redirects should adopt the target URL's region.
 
       * `:unsigned_headers` - List of header names to exclude from signing (optional)
 
@@ -74,8 +79,25 @@ if Code.ensure_loaded?(Req.Request) do
     A streamed request body is signed as `UNSIGNED-PAYLOAD`. Over `https` this is
     automatic; over plain `http` it raises unless `payload: :unsigned` is passed.
 
+    For S3-family services, the request path is signed as given (not
+    percent-encoded once), so pass the path already percent-encoded. Because
+    `req.url` is serialized and re-parsed for signing, a hand-built `%URI{}`
+    carrying a fragment (or a literal `#` in `:path`) is signed without that
+    fragment.
+
     Attach this plugin after any custom plugin that changes the request URL, body,
     or headers. Request steps appended after AWS signing may make the signature stale.
+
+    ## Inspection and Logging Caveats
+
+    * A signed `%Req.Request{}` (for example returned from `Req.run/2` or seen by
+      a later request, response, or error step) prints `x-amz-security-token`
+      (and `x-amz-s3session-token`) in full when inspected because `Req` redacts
+      only the `authorization` header.
+    * `Req` logs redirect `Location` URLs at `:debug` level by default
+      (`redirect_log_level: :debug`). Set `redirect_log_level: false` when
+      following redirects on requests whose `Location` may carry presigned query
+      parameters.
     """
 
     alias AWSAuth.Credentials
@@ -116,7 +138,17 @@ if Code.ensure_loaded?(Req.Request) do
     """
     @spec attach(Req.Request.t(), keyword()) :: Req.Request.t()
     def attach(%Req.Request{} = request, opts) when is_list(opts) do
-      _validated = Keyword.validate!(opts, @valid_options)
+      if !Keyword.keyword?(opts) do
+        raise ArgumentError, "expected options to be a keyword list"
+      end
+
+      opts =
+        Enum.map(opts, fn
+          {:credentials, creds} -> {:credentials, parse_credentials!(creds)}
+          entry -> entry
+        end)
+
+      _validated = AWSAuth.Utils.validate_options!(opts, @valid_options)
       credentials = get_credentials!(opts)
       service = get_service!(opts)
       explicit_region = Keyword.get(opts, :region)
@@ -139,6 +171,10 @@ if Code.ensure_loaded?(Req.Request) do
           sign_request(req, credentials, service, explicit_region, payload_opt, signing_opts)
         end
       )
+    end
+
+    def attach(%Req.Request{}, _opts) do
+      raise ArgumentError, "expected options to be a keyword list"
     end
 
     defp sign_request(req, credentials, service, explicit_region, payload_opt, signing_opts) do
@@ -218,10 +254,10 @@ if Code.ensure_loaded?(Req.Request) do
       end
     end
 
-    # Preserve the pre-SigV4a Req behavior for ordinary SigV4 requests: a
-    # region-set header has no SigV4 meaning and is removed instead of being
-    # signed and forwarded. SigV4a keeps it as deliberate caller input when an
-    # explicit :region_set option does not override it.
+    # Under SigV4, remove a caller-supplied `x-amz-region-set` header instead of
+    # signing and forwarding it (behavior introduced in 1.7.0; 1.6.0 signed and
+    # forwarded it). Under SigV4a, keep it as caller input unless `:region_set`
+    # overrides it.
     defp drop_sigv4_region_set(headers, signing_opts) do
       if Keyword.get(signing_opts, :signature_version, :sigv4) == :sigv4,
         do: drop_headers_case_insensitive(headers, ["x-amz-region-set"]),
@@ -313,13 +349,30 @@ if Code.ensure_loaded?(Req.Request) do
       end
     end
 
+    defp parse_credentials!(%Credentials{} = creds), do: creds
+
+    defp parse_credentials!(creds) when is_map(creds) and not is_struct(creds) do
+      Credentials.from_map(creds)
+    end
+
+    defp parse_credentials!(creds) when is_list(creds) do
+      if Keyword.keyword?(creds) do
+        Credentials.from_map(creds)
+      else
+        raise ArgumentError,
+              "invalid :credentials option; expected an %AWSAuth.Credentials{} struct, a map, or a keyword list"
+      end
+    end
+
+    defp parse_credentials!(_other) do
+      raise ArgumentError,
+            "invalid :credentials option; expected an %AWSAuth.Credentials{} struct, a map, or a keyword list"
+    end
+
     defp get_credentials!(opts) do
       case Keyword.fetch(opts, :credentials) do
         {:ok, %Credentials{} = creds} ->
           creds
-
-        {:ok, creds} when is_list(creds) or is_map(creds) ->
-          Credentials.from_map(creds)
 
         :error ->
           raise ArgumentError, """

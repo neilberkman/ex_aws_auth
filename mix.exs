@@ -1,7 +1,7 @@
 defmodule ExAWSAuth.MixProject do
   use Mix.Project
 
-  @version "1.8.0"
+  @version "1.9.0"
   @source_url "https://github.com/neilberkman/ex_aws_auth"
 
   def project do
@@ -9,7 +9,7 @@ defmodule ExAWSAuth.MixProject do
       app: :ex_aws_auth,
       name: "AWSAuth",
       version: @version,
-      elixir: "~> 1.15",
+      elixir: "~> 1.17",
       source_url: @source_url,
       homepage_url: @source_url,
       description: description(),

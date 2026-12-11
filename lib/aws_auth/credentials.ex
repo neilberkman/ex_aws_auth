@@ -102,14 +102,26 @@ defmodule AWSAuth.Credentials do
       })
   """
   @spec from_map(map() | keyword()) :: t()
-  def from_map(map_or_keyword) do
-    map = if Keyword.keyword?(map_or_keyword), do: Map.new(map_or_keyword), else: map_or_keyword
+  def from_map(%__MODULE__{} = creds), do: creds
 
+  def from_map(map) when is_map(map) and not is_struct(map) do
     %__MODULE__{
-      access_key_id: map[:access_key_id] || map["access_key_id"],
-      region: map[:region] || map["region"],
-      secret_access_key: map[:secret_access_key] || map["secret_access_key"],
-      session_token: map[:session_token] || map["session_token"]
+      access_key_id: Map.get(map, :access_key_id) || Map.get(map, "access_key_id"),
+      region: Map.get(map, :region) || Map.get(map, "region"),
+      secret_access_key: Map.get(map, :secret_access_key) || Map.get(map, "secret_access_key"),
+      session_token: Map.get(map, :session_token) || Map.get(map, "session_token")
     }
+  end
+
+  def from_map(keyword) when is_list(keyword) do
+    if Keyword.keyword?(keyword) do
+      keyword |> Map.new() |> from_map()
+    else
+      raise ArgumentError, "expected credentials to be a map or keyword list"
+    end
+  end
+
+  def from_map(_other) do
+    raise ArgumentError, "expected credentials to be a map or keyword list"
   end
 end

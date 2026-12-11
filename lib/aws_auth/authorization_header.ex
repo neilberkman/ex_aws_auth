@@ -16,6 +16,7 @@ defmodule AWSAuth.AuthorizationHeader do
         opts \\ []
       ) do
     AWSAuth.Utils.validate_credentials!(access_key, secret_key)
+    AWSAuth.Utils.validate_session_token!(session_token)
     uri = URI.parse(url)
     AWSAuth.Utils.validate_host!(uri)
 
@@ -26,7 +27,7 @@ defmodule AWSAuth.AuthorizationHeader do
       end
 
     http_method = String.upcase(http_method)
-    service = to_string(service)
+    service = service |> to_string() |> AWSAuth.Utils.validate_signing_field!(:service)
 
     unsigned_headers = Keyword.get(opts, :unsigned_headers, [])
     uri_escape_path = resolve_uri_escape_path(opts, service)
@@ -43,21 +44,14 @@ defmodule AWSAuth.AuthorizationHeader do
       |> Map.drop(["x-amz-security-token", "x-amz-s3session-token"])
       |> Map.put_new("host", AWSAuth.Utils.host_header(uri))
 
-    s3express_session =
-      Keyword.get(opts, :auth_scheme) == :s3express_session or
-        Keyword.get(opts, :s3express_session, false) == true
-
-    token_header =
-      if s3express_session,
-        do: "x-amz-s3session-token",
-        else: "x-amz-security-token"
+    token_header = AWSAuth.Utils.session_token_header(opts)
 
     headers =
       if session_token do
         Map.put(
           headers,
           token_header,
-          AWSAuth.Utils.normalize_header_value(session_token)
+          AWSAuth.Utils.normalize_header_value(session_token, token_header)
         )
       else
         headers
@@ -140,10 +134,17 @@ defmodule AWSAuth.AuthorizationHeader do
     AWSAuth.Utils.validate_required_signed_headers!(unsigned_headers, ["host", "x-amz-date"])
   end
 
-  defp normalize_region(region, :sigv4, _uri), do: String.downcase(region)
+  defp normalize_region(region, :sigv4, _uri) do
+    region
+    |> AWSAuth.Utils.validate_signing_field!(:region)
+    |> String.downcase()
+  end
 
-  defp normalize_region(region, :sigv4a, _uri) when is_binary(region) and region != "",
-    do: String.downcase(region)
+  defp normalize_region(region, :sigv4a, _uri) when is_binary(region) and region != "" do
+    region
+    |> AWSAuth.Utils.validate_signing_field!(:region)
+    |> String.downcase()
+  end
 
   defp normalize_region(region, :sigv4a, uri) when is_nil(region) or region == "" do
     case AWSAuth.Utils.parse_aws_url(URI.to_string(uri)) do

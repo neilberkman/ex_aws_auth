@@ -25,7 +25,7 @@ Add `ex_aws_auth` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_aws_auth, "~> 1.8"},
+    {:ex_aws_auth, "~> 1.9"},
     {:req, "~> 0.7"}  # Optional, for Req plugin
   ]
 end
@@ -270,8 +270,11 @@ the final data chunk and terminating `0`-byte chunk may be smaller.
 `allow_small_chunks: true` when targeting S3-compatible services that accept
 smaller non-final chunks.
 
-Do not attach `AWSAuth.Req` to this request: `sign_request/5` has already
-signed the headers and owns the encoded body stream.
+Do not attach `AWSAuth.Req` to this request: `sign_request/5` signs the request
+once with a fixed timestamp and owns the encoded body stream. Enabling Req
+retries replays the same signature and `x-amz-date` on each attempt until the
+server's clock-skew window closes; to sign each attempt with a fresh timestamp,
+call `sign_request/5` again per attempt.
 
 ### Event Stream Signing (Bidirectional Streaming)
 
@@ -367,6 +370,27 @@ signed_url = AWSAuth.sign_url(creds, "GET", url, "s3",
   region: "eu-west-1"
 )
 ```
+
+### Signing and Req Caveats
+
+- **S3 paths and fragments**: For S3-family services, the URL path is signed as
+  given (not percent-encoded once), so pass the path already percent-encoded.
+  A hand-built `%URI{}` carrying a fragment (or a literal `#` in `:path`) is
+  signed without the fragment.
+- **Cross-region redirects with explicit `:region`**: With `AWSAuth.Req` and
+  `redirect_trusted: true`, an explicit `:region` option wins over the redirect
+  destination's region when re-signing, causing signature verification to fail
+  at the destination server. Leave `:region` unset when cross-region redirects
+  should adopt the target URL's region.
+- **Signed `AWSAuth.S3Chunked` requests and retries**: `sign_request/5` signs
+  the request once; enabling Req retries replays the same signature until the
+  server's clock-skew window closes.
+- **Inspecting and logging signed `Req` requests**: A signed `%Req.Request{}`
+  prints `x-amz-security-token` (and `x-amz-s3session-token`) in full when
+  inspected because `Req` redacts only `authorization`. `Req` also logs
+  redirect `Location` URLs at `:debug` level by default; set
+  `redirect_log_level: false` when following redirects that may carry presigned
+  query parameters.
 
 ## Legacy API (Backward Compatibility)
 

@@ -54,12 +54,348 @@ defmodule AWSAuth.HardeningTest do
       refute Exception.message(error) =~ @creds.secret_access_key
     end
 
+    test "non-struct credentials raise ArgumentError without leaking secrets in the stack trace" do
+      secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+      token = "EXAMPLE-SESSION-TOKEN"
+
+      plain_map = %{
+        access_key_id: "AKIDEXAMPLE",
+        secret_access_key: secret,
+        session_token: token
+      }
+
+      keyword_creds = [
+        access_key_id: "AKIDEXAMPLE",
+        secret_access_key: secret,
+        session_token: token
+      ]
+
+      calls = [
+        fn creds -> AWSAuth.sign_authorization_header(creds, "GET", @url, "s3") end,
+        fn creds ->
+          AWSAuth.sign_authorization_header(creds, "GET", @url, "s3", timestamp: @time)
+        end,
+        fn creds -> AWSAuth.sign_url(creds, "GET", @url, "s3") end,
+        fn creds -> AWSAuth.sign_url(creds, "GET", @url, "s3", timestamp: @time) end,
+        fn creds -> AWSAuth.S3Chunked.sign_request(creds, "PUT", @url, "body") end,
+        fn creds ->
+          AWSAuth.S3Chunked.sign_request(creds, "PUT", @url, "body", timestamp: @time)
+        end,
+        fn creds -> EventStream.sign_event(creds, "transcribe", "00", <<>>, "", @time) end,
+        fn creds ->
+          EventStream.sign_event(creds, "transcribe", "00", <<>>, "", @time, region: "us-east-1")
+        end,
+        fn creds -> EventStream.sign_message(creds, "transcribe", "00", "", @time) end,
+        fn creds ->
+          EventStream.sign_message(creds, "transcribe", "00", "", @time, region: "us-east-1")
+        end
+      ]
+
+      for invalid_creds <- [plain_map, keyword_creds], call <- calls do
+        formatted =
+          try do
+            call.(invalid_creds)
+            flunk("expected ArgumentError")
+          rescue
+            e in ArgumentError ->
+              assert Exception.message(e) =~ "AWSAuth.Credentials"
+              Exception.format(:error, e, __STACKTRACE__)
+
+            e ->
+              flunk(
+                "expected ArgumentError, got #{inspect(e.__struct__)}: #{Exception.format(:error, e, __STACKTRACE__)}"
+              )
+          end
+
+        refute formatted =~ secret
+        refute formatted =~ token
+      end
+    end
+
     test "event signing requires the secret but not the access key" do
       secret_only = %Credentials{secret_access_key: "SK", region: "us-east-1"}
       assert {_frame, _sig} = EventStream.sign_message(secret_only, "bedrock", "00", "p", @time)
 
       assert_raise ArgumentError, ~r/secret access key is missing/, fn ->
         EventStream.sign_message(%Credentials{region: "us-east-1"}, "bedrock", "00", "p", @time)
+      end
+    end
+
+    test "AWSAuth.Req.attach/2 option validation and credential type errors never echo secrets" do
+      secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+      token = "IQoJb3JpZ2luX2VjSESSIONTOKENEXAMPLE0123456789"
+
+      kw_creds = [
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: secret,
+        session_token: token,
+        region: "us-east-1"
+      ]
+
+      map_creds = Map.new(kw_creds)
+
+      cases = [
+        {"unknown option with keyword credentials",
+         [credentials: kw_creds, sevice: "s3", service: "s3"], ~r/unknown keys.*\[:sevice\]/},
+        {"duplicate option with keyword credentials",
+         [credentials: kw_creds, service: "s3", service: "s3"], ~r/duplicate keys.*\[:service\]/},
+        {"unknown option with map credentials",
+         [credentials: map_creds, service: "s3", regoin: "us-east-1"],
+         ~r/unknown keys.*\[:regoin\]/},
+        {"duplicate credentials option",
+         [credentials: kw_creds, credentials: map_creds, service: "s3"],
+         ~r/duplicate keys.*\[:credentials\]/},
+        {"unsupported tuple credentials", [credentials: {secret, token}, service: "s3"],
+         ~r/credentials/i},
+        {"non-keyword list credentials", [credentials: [secret, token], service: "s3"],
+         ~r/credentials/i},
+        {"non-Credentials struct credentials",
+         [credentials: URI.parse("https://#{secret}:#{token}@example.com"), service: "s3"],
+         ~r/credentials/i},
+        {"non-list opts map", %{credentials: map_creds, service: "s3"}, ~r/keyword list/i},
+        {"non-keyword opts list", [{:credentials, kw_creds}, secret], ~r/keyword list/i}
+      ]
+
+      for {label, opts, pattern} <- cases do
+        formatted =
+          try do
+            AWSReq.attach(Req.new(), opts)
+            flunk("expected ArgumentError for #{label}")
+          rescue
+            e in ArgumentError ->
+              assert Exception.message(e) =~ pattern,
+                     "unexpected message for #{label}: #{Exception.message(e)}"
+
+              Exception.format(:error, e, __STACKTRACE__)
+
+            e ->
+              flunk(
+                "expected ArgumentError for #{label}, got #{inspect(e.__struct__)}: " <>
+                  Exception.format(:error, e, __STACKTRACE__)
+              )
+          end
+
+        refute formatted =~ secret, "leaked secret in #{label}: #{formatted}"
+        refute formatted =~ token, "leaked session token in #{label}: #{formatted}"
+      end
+    end
+
+    test "Credentials.from_map/1 raises a fixed ArgumentError on unsupported types without echoing secrets" do
+      secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+      token = "IQoJb3JpZ2luX2VjSESSIONTOKENEXAMPLE0123456789"
+
+      for bad <- [{secret, token}, [secret, token], URI.parse("https://#{secret}@example.com")] do
+        formatted =
+          try do
+            Credentials.from_map(bad)
+            flunk("expected ArgumentError")
+          rescue
+            e in ArgumentError ->
+              Exception.format(:error, e, __STACKTRACE__)
+          end
+
+        refute formatted =~ secret
+        refute formatted =~ token
+      end
+    end
+
+    test "non-binary session_token raises ArgumentError without echoing the value" do
+      token = "IQoJb3JpZ2luX2VjSESSIONTOKENEXAMPLE0123456789"
+      bad_creds = %{@creds | session_token: {:system, token}}
+
+      calls = [
+        fn ->
+          AWSAuth.sign_authorization_header(bad_creds, "GET", @url, "s3", timestamp: @time)
+        end,
+        fn -> AWSAuth.sign_url(bad_creds, "GET", @url, "s3", timestamp: @time) end,
+        fn -> AWSAuth.S3Chunked.sign_request(bad_creds, "PUT", @url, "body", timestamp: @time) end
+      ]
+
+      for call <- calls do
+        formatted =
+          try do
+            call.()
+            flunk("expected ArgumentError")
+          rescue
+            e in ArgumentError ->
+              assert Exception.message(e) =~ ~r/session token/i
+              Exception.format(:error, e, __STACKTRACE__)
+
+            e ->
+              flunk(
+                "expected ArgumentError, got #{inspect(e.__struct__)}: " <>
+                  Exception.format(:error, e, __STACKTRACE__)
+              )
+          end
+
+        refute formatted =~ token
+      end
+    end
+
+    test "S3Chunked option errors never echo SSE-C keys and inspect/1 redacts sensitive headers" do
+      token = "IQoJb3JpZ2luX2VjSESSIONTOKENEXAMPLE0123456789"
+      ssec_key = "c3NlLWMta2V5LWV4YW1wbGUtMzItYnl0ZXM="
+      ssec_md5 = "bWQ1LWV4YW1wbGUtbWQ1"
+
+      headers = %{
+        "x-amz-server-side-encryption-customer-algorithm" => "AES256",
+        "x-amz-server-side-encryption-customer-key" => ssec_key,
+        "x-amz-server-side-encryption-customer-key-md5" => ssec_md5
+      }
+
+      for {label, opts, pattern} <- [
+            {"unknown option", [headers: headers, chunksize: 8192],
+             ~r/unknown keys.*\[:chunksize\]/},
+            {"duplicate option", [headers: headers, region: "us-east-1", region: "us-west-2"],
+             ~r/duplicate keys.*\[:region\]/},
+            {"non-list opts", %{headers: headers}, ~r/keyword list/i}
+          ] do
+        formatted =
+          try do
+            AWSAuth.S3Chunked.sign_request(@creds, "PUT", @url, "body", opts)
+            flunk("expected ArgumentError for #{label}")
+          rescue
+            e in ArgumentError ->
+              assert Exception.message(e) =~ pattern
+              Exception.format(:error, e, __STACKTRACE__)
+
+            e ->
+              flunk(
+                "expected ArgumentError for #{label}, got #{inspect(e.__struct__)}: " <>
+                  Exception.format(:error, e, __STACKTRACE__)
+              )
+          end
+
+        refute formatted =~ ssec_key, "leaked SSE-C key in #{label}: #{formatted}"
+        refute formatted =~ ssec_md5, "leaked SSE-C md5 in #{label}: #{formatted}"
+      end
+
+      assert_raise ArgumentError, ~r/unknown keys.*\[:bogus\]/, fn ->
+        AWSAuth.S3Chunked.encoded_content_length(10, 8192, :sigv4, %{}, bogus: true)
+      end
+
+      creds_with_token = %{@creds | session_token: token}
+
+      signed_standard =
+        AWSAuth.S3Chunked.sign_request(creds_with_token, "PUT", @url, "body",
+          timestamp: @time,
+          headers: headers
+        )
+
+      inspected_standard = inspect(signed_standard, limit: :infinity, printable_limit: :infinity)
+      refute inspected_standard =~ token
+      refute inspected_standard =~ ssec_key
+      refute inspected_standard =~ ssec_md5
+      refute inspected_standard =~ "Signature="
+      assert inspected_standard =~ "x-amz-security-token"
+      assert inspected_standard =~ "authorization"
+      assert inspected_standard =~ "x-amz-server-side-encryption-customer-key"
+      assert inspected_standard =~ "x-amz-server-side-encryption-customer-key-md5"
+      assert inspected_standard =~ "AES256"
+
+      express_url = "https://b--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/key"
+
+      signed_express =
+        AWSAuth.S3Chunked.sign_request(creds_with_token, "PUT", express_url, "body",
+          timestamp: @time,
+          auth_scheme: :s3express_session
+        )
+
+      inspected_express = inspect(signed_express, limit: :infinity, printable_limit: :infinity)
+      refute inspected_express =~ token
+      refute inspected_express =~ "Signature="
+      assert inspected_express =~ "x-amz-s3session-token"
+      assert inspected_express =~ "authorization"
+    end
+  end
+
+  describe "signing field byte validation" do
+    @bad_scope_values [
+      {"CR", "val\revil-marker"},
+      {"comma", "val,evil-marker"},
+      {"LF", "val\nevil-marker"},
+      {"CRLF", "val\r\nx-evil: evil-marker"},
+      {"space", "val evil-marker"},
+      {"slash", "val/evil-marker"},
+      {"non-ASCII", "val\u00E9evil-marker"},
+      {"high byte", <<"val", 0x80, "evil-marker">>}
+    ]
+
+    test "rejects invalid bytes in region on header, query, and S3 chunked paths" do
+      for {_label, bad_region} <- @bad_scope_values do
+        for call <- [
+              fn ->
+                AWSAuth.sign_authorization_header(@creds, "GET", @url, "s3",
+                  region: bad_region,
+                  timestamp: @time
+                )
+              end,
+              fn ->
+                AWSAuth.sign_url(@creds, "GET", @url, "s3",
+                  region: bad_region,
+                  timestamp: @time
+                )
+              end,
+              fn ->
+                AWSAuth.S3Chunked.sign_request(@creds, "PUT", @url, "body",
+                  region: bad_region,
+                  timestamp: @time
+                )
+              end
+            ] do
+          error = assert_raise ArgumentError, call
+          assert Exception.message(error) =~ ~r/region/i
+          refute Exception.message(error) =~ "evil-marker"
+        end
+      end
+    end
+
+    test "rejects invalid bytes in service on header, query, and S3 chunked paths" do
+      for {_label, bad_service} <- @bad_scope_values do
+        for call <- [
+              fn ->
+                AWSAuth.sign_authorization_header(@creds, "GET", @url, bad_service,
+                  timestamp: @time
+                )
+              end,
+              fn ->
+                AWSAuth.sign_url(@creds, "GET", @url, bad_service, timestamp: @time)
+              end,
+              fn ->
+                AWSAuth.S3Chunked.sign_request(@creds, "PUT", @url, "body",
+                  service: bad_service,
+                  timestamp: @time
+                )
+              end
+            ] do
+          error = assert_raise ArgumentError, call
+          assert Exception.message(error) =~ ~r/service/i
+          refute Exception.message(error) =~ "evil-marker"
+        end
+      end
+    end
+
+    test "rejects invalid bytes in access key ID on header, query, and S3 chunked paths" do
+      bad_keys = @bad_scope_values
+
+      for {_label, bad_key} <- bad_keys do
+        bad_creds = %{@creds | access_key_id: bad_key}
+
+        for call <- [
+              fn ->
+                AWSAuth.sign_authorization_header(bad_creds, "GET", @url, "s3", timestamp: @time)
+              end,
+              fn ->
+                AWSAuth.sign_url(bad_creds, "GET", @url, "s3", timestamp: @time)
+              end,
+              fn ->
+                AWSAuth.S3Chunked.sign_request(bad_creds, "PUT", @url, "body", timestamp: @time)
+              end
+            ] do
+          error = assert_raise ArgumentError, call
+          assert Exception.message(error) =~ ~r/access key/i
+          refute Exception.message(error) =~ "evil-marker"
+        end
       end
     end
   end
@@ -237,6 +573,124 @@ defmodule AWSAuth.HardeningTest do
     end
   end
 
+  describe "header value control byte validation" do
+    test "refuses all C0 control bytes other than HTAB and DEL on every signing path without echoing the value" do
+      disallowed_bytes = Enum.to_list(0x00..0x08) ++ Enum.to_list(0x0A..0x1F) ++ [0x7F]
+      secret_marker = "HEADER-VALUE-SECRET-MARKER"
+
+      # Exhaustively verify every disallowed byte through header signing
+      for byte <- disallowed_bytes do
+        bad_value = <<"v", byte, secret_marker::binary>>
+
+        error =
+          assert_raise ArgumentError, fn ->
+            AWSAuth.sign_authorization_header(@creds, "PUT", @url, "s3",
+              headers: %{"X-Amz-Meta-Ctrl" => bad_value},
+              timestamp: @time
+            )
+          end
+
+        assert Exception.message(error) =~ "x-amz-meta-ctrl"
+        refute Exception.message(error) =~ secret_marker
+      end
+
+      # Verify representative injection and control payloads across every signing path
+      representative_values = [
+        "v\r\nx-amz-acl: public-read #{secret_marker}",
+        "v\n#{secret_marker}",
+        "v\r#{secret_marker}",
+        "v\f#{secret_marker}",
+        "v\v#{secret_marker}",
+        <<"v", 0x00, secret_marker::binary>>,
+        <<"v", 0x01, secret_marker::binary>>,
+        <<"v", 0x7F, secret_marker::binary>>
+      ]
+
+      for bad_value <- representative_values do
+        paths = [
+          {"sign_authorization_header map", "x-amz-meta-t",
+           fn ->
+             AWSAuth.sign_authorization_header(@creds, "PUT", @url, "s3",
+               headers: %{"X-Amz-Meta-T" => bad_value},
+               timestamp: @time
+             )
+           end},
+          {"sign_authorization_header list", "x-amz-meta-t",
+           fn ->
+             AWSAuth.sign_authorization_header(@creds, "PUT", @url, "s3",
+               headers: [{"X-Amz-Meta-T", ["ok", bad_value]}],
+               timestamp: @time
+             )
+           end},
+          {"sign_authorization_header session_token", "x-amz-security-token",
+           fn ->
+             AWSAuth.sign_authorization_header(
+               %{@creds | session_token: bad_value},
+               "GET",
+               @url,
+               "s3",
+               timestamp: @time
+             )
+           end},
+          {"sign_url", "x-amz-meta-t",
+           fn ->
+             AWSAuth.sign_url(@creds, "PUT", @url, "s3",
+               headers: %{"X-Amz-Meta-T" => bad_value},
+               timestamp: @time
+             )
+           end},
+          {"S3Chunked headers", "x-amz-meta-t",
+           fn ->
+             AWSAuth.S3Chunked.sign_request(@creds, "PUT", @url, "body",
+               headers: %{"X-Amz-Meta-T" => bad_value},
+               timestamp: @time
+             )
+           end},
+          {"S3Chunked trailers", "x-amz-checksum-sha256",
+           fn ->
+             AWSAuth.S3Chunked.sign_request(@creds, "PUT", @url, "body",
+               trailers: %{"x-amz-checksum-sha256" => bad_value},
+               timestamp: @time
+             )
+           end},
+          {"AWSAuth.Req", "x-amz-meta-t",
+           fn ->
+             Req.new(
+               adapter: CaptureAdapter,
+               method: :put,
+               url: @url,
+               headers: %{"x-amz-meta-t" => bad_value}
+             )
+             |> Req.Request.put_private(:capture_test_pid, self())
+             |> AWSReq.attach(credentials: @creds, service: "s3")
+             |> Req.Request.run_request()
+           end}
+        ]
+
+        for {label, expected_header, call} <- paths do
+          error = assert_raise ArgumentError, call
+          msg = Exception.message(error)
+
+          assert msg =~ expected_header,
+                 "expected #{expected_header} in message for #{label}, got: #{msg}"
+
+          refute msg =~ secret_marker, "leaked header value in #{label}: #{msg}"
+        end
+      end
+    end
+
+    test "preserves SP and HTAB whitespace-run folding in header values" do
+      headers =
+        AWSAuth.sign_authorization_header(@creds, "PUT", @url, "s3",
+          headers: %{"x-amz-meta-ws" => " \t a   b\t\tc \t "},
+          timestamp: @time,
+          return_format: :map
+        )
+
+      assert headers["x-amz-meta-ws"] == "a b c"
+    end
+  end
+
   describe "event stream encoding limits" do
     test "header values over 32767 bytes raise instead of wrapping the length" do
       assert <<2, ":x", 7, 127, 255, _::binary>> =
@@ -406,7 +860,13 @@ defmodule AWSAuth.HardeningTest do
             "https://ec2-54-210-1-2.compute-1.amazonaws.com/collect",
             "https://other.s3-website-us-east-1.amazonaws.com/collect",
             "https://sts.us-east-1.amazonaws.com/",
-            "http://b.s3.eu-west-1.amazonaws.com/key"
+            "http://b.s3.eu-west-1.amazonaws.com/key",
+            "https://s3express-x-1234567890.us-east-1.elb.amazonaws.com/obj",
+            "https://s3.foo.s3-website-us-east-1.amazonaws.com/obj",
+            "https://s3.abcdefghijkl.us-east-1.rds.amazonaws.com:5432/obj",
+            "https://s3.s3-website-us-east-1.amazonaws.com/obj",
+            "https://s3-fips.us-east-1.elb.amazonaws.com/obj",
+            "https://s3.elb.amazonaws.com/obj"
           ] do
         redirecting_request(location,
           redirect_trusted: true,
@@ -422,6 +882,40 @@ defmodule AWSAuth.HardeningTest do
         end
 
         assert Req.Request.get_header(second, "x-amz-server-side-encryption-customer-key") == []
+      end
+    end
+
+    test "redirect_trusted re-signs across documented S3 endpoint forms" do
+      for {location, expected_scope_fragment} <- [
+            {"https://bucket.s3.us-west-2.amazonaws.com/key", "/us-west-2/s3/aws4_request"},
+            {"https://s3.us-west-2.amazonaws.com/bucket/key", "/us-west-2/s3/aws4_request"},
+            {"https://bucket.s3.amazonaws.com/key", "/us-east-1/s3/aws4_request"},
+            {"https://bucket.s3.dualstack.eu-west-1.amazonaws.com/key",
+             "/eu-west-1/s3/aws4_request"},
+            {"https://bucket.s3-fips.us-west-2.amazonaws.com/key", "/us-west-2/s3/aws4_request"},
+            {"https://bucket.s3-fips.dualstack.us-west-2.amazonaws.com/key",
+             "/us-west-2/s3/aws4_request"},
+            {"https://ap-123456789012.s3-accesspoint.us-west-2.amazonaws.com/key",
+             "/us-west-2/s3/aws4_request"},
+            {"https://mfzwi23gnjvgw.mrap.accesspoint.s3-global.amazonaws.com/key",
+             "/us-east-1/s3/aws4_request"},
+            {"https://b--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/key",
+             "/us-east-1/s3/aws4_request"},
+            {"https://s3express-control.us-west-2.amazonaws.com/", "/us-west-2/s3/aws4_request"},
+            {"https://bucket.s3.cn-north-1.amazonaws.com.cn/key", "/cn-north-1/s3/aws4_request"},
+            {"https://bucket.s3.us-west-2.api.aws/key", "/us-west-2/s3/aws4_request"},
+            {"https://bucket.s3.cn-north-1.api.amazonwebservices.com.cn/key",
+             "/cn-north-1/s3/aws4_request"}
+          ] do
+        redirecting_request(location, redirect_trusted: true)
+
+        assert_receive {:captured_request, %{url: %URI{host: "b.s3.us-east-1.amazonaws.com"}}}
+        assert_receive {:captured_request, second}
+        assert URI.to_string(second.url) == location
+
+        assert [auth] = Req.Request.get_header(second, "authorization")
+        assert auth =~ expected_scope_fragment, "expected #{expected_scope_fragment} in #{auth}"
+        assert Req.Request.get_header(second, "x-amz-security-token") == ["SESSION-TOKEN"]
       end
     end
 

@@ -74,7 +74,8 @@ defmodule AWSAuth do
   Signs a URL using AWS Signature V4 or 4A with a Credentials struct.
 
   This is a convenience overload that accepts an `AWSAuth.Credentials` struct.
-  The URL path is signed as it will appear on the wire, so pass it percent-encoded.
+  For S3-family services, the URL path is signed as given (not percent-encoded once), so pass the path already percent-encoded.
+  URL fragments are omitted from the signed path (including when a hand-built `%URI{}` carries a fragment or a literal `#` in `:path`).
   Existing query parameters are decoded and re-encoded into the presigned URL (`+` in the wire query is signed as a space; send `%2B` for a literal plus).
 
   ## Parameters
@@ -115,7 +116,9 @@ defmodule AWSAuth do
       # Custom expiration (1 hour)
       signed_url = AWSAuth.sign_url(creds, "GET", url, "s3", expires_in: 3600)
   """
-  def sign_url(%Credentials{} = creds, http_method, url, service, opts \\ []) do
+  def sign_url(credentials, http_method, url, service, opts \\ [])
+
+  def sign_url(%Credentials{} = creds, http_method, url, service, opts) do
     headers = Keyword.get(opts, :headers, %{})
     payload = Keyword.get(opts, :payload, "")
     timestamp = Keyword.get(opts, :timestamp, current_time())
@@ -155,10 +158,15 @@ defmodule AWSAuth do
     )
   end
 
+  def sign_url(_credentials, _http_method, _url, _service, _opts) do
+    raise ArgumentError, "expected credentials to be an %AWSAuth.Credentials{} struct"
+  end
+
   @doc """
   `AWSAuth.sign_url(access_key, secret_key, http_method, url, region, service, headers, request_time, payload, session_token)`
 
-  The URL path is signed as it will appear on the wire, so pass it percent-encoded.
+  For S3-family services, the URL path is signed as given (not percent-encoded once), so pass the path already percent-encoded.
+  URL fragments are omitted from the signed path (including when a hand-built `%URI{}` carries a fragment or a literal `#` in `:path`).
   Existing query parameters are decoded and re-encoded into the presigned URL (`+` in the wire query is signed as a space; send `%2B` for a literal plus).
 
   `access_key`: Your AWS Access key
@@ -282,7 +290,8 @@ defmodule AWSAuth do
   Signs request headers using AWS Signature V4 or 4A with a Credentials struct.
 
   This is a convenience overload that accepts an `AWSAuth.Credentials` struct.
-  The URL path is signed as it will appear on the wire, so pass it percent-encoded.
+  For S3-family services, the URL path is signed as given (not percent-encoded once), so pass the path already percent-encoded.
+  URL fragments are omitted from the signed path (including when a hand-built `%URI{}` carries a fragment or a literal `#` in `:path`).
   `+` in the wire query is signed as a space; send `%2B` for a literal plus.
 
   ## Parameters
@@ -347,7 +356,9 @@ defmodule AWSAuth do
       )
       # => %{"authorization" => "AWS4-HMAC-SHA256 ...", "x-amz-date" => "..."}
   """
-  def sign_authorization_header(%Credentials{} = creds, http_method, url, service, opts \\ [])
+  def sign_authorization_header(credentials, http_method, url, service, opts \\ [])
+
+  def sign_authorization_header(%Credentials{} = creds, http_method, url, service, opts)
       when is_list(opts) do
     headers = Keyword.get(opts, :headers, %{})
     payload = Keyword.get(opts, :payload, "")
@@ -392,10 +403,16 @@ defmodule AWSAuth do
     format_headers(signed_headers, return_format)
   end
 
+  def sign_authorization_header(credentials, _http_method, _url, _service, _opts)
+      when not is_struct(credentials, Credentials) do
+    raise ArgumentError, "expected credentials to be an %AWSAuth.Credentials{} struct"
+  end
+
   @doc """
   `AWSAuth.sign_authorization_header(access_key, secret_key, http_method, url, region, service, headers, payload, request_time, session_token)`
 
-  The URL path is signed as it will appear on the wire, so pass it percent-encoded.
+  For S3-family services, the URL path is signed as given (not percent-encoded once), so pass the path already percent-encoded.
+  URL fragments are omitted from the signed path (including when a hand-built `%URI{}` carries a fragment or a literal `#` in `:path`).
   `+` in the wire query is signed as a space; send `%2B` for a literal plus.
 
   `access_key`: Your AWS Access key

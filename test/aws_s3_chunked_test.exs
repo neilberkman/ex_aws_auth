@@ -133,6 +133,177 @@ defmodule AWSAuth.S3ChunkedTest do
     assert byte_size(wire) == signed.content_length
   end
 
+  test "independently recomputes S3Chunked trailer string-to-sign, signature, and wire framing" do
+    access_key = "AKIDEXAMPLE"
+    secret_key = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+
+    creds = %Credentials{
+      access_key_id: access_key,
+      secret_access_key: secret_key,
+      region: "us-east-1"
+    }
+
+    timestamp = ~N[2015-08-30 12:36:00]
+    amz_date = "20150830T123600Z"
+    date = "20150830"
+    region = "us-east-1"
+    service = "s3"
+    scope = date <> "/" <> region <> "/" <> service <> "/aws4_request"
+
+    chunk1 = :binary.copy("a", 8_192)
+    chunk2 = :binary.copy("b", 808)
+    body = chunk1 <> chunk2
+
+    crc32c_val = "sOO8/Q=="
+    sha256_val = Base.encode64(:crypto.hash(:sha256, body))
+
+    # Pass trailers in reverse alphabetical order to verify canonical sorting.
+    signed =
+      S3Chunked.sign_request(
+        creds,
+        "PUT",
+        "https://bucket.s3.us-east-1.amazonaws.com/object.bin",
+        body,
+        timestamp: timestamp,
+        chunk_size: 8_192,
+        trailers: [
+          {"x-amz-checksum-sha256", sha256_val},
+          {"x-amz-checksum-crc32c", crc32c_val}
+        ]
+      )
+
+    # Derive the SigV4 signing key directly with :crypto.mac.
+    k_date = :crypto.mac(:hmac, :sha256, "AWS4" <> secret_key, date)
+    k_region = :crypto.mac(:hmac, :sha256, k_date, region)
+    k_service = :crypto.mac(:hmac, :sha256, k_region, service)
+    signing_key = :crypto.mac(:hmac, :sha256, k_service, "aws4_request")
+
+    empty_sha256 = :crypto.hash(:sha256, "") |> Base.encode16(case: :lower)
+
+    # Recompute the initial request seed signature.
+    canonical_request =
+      "PUT\n" <>
+        "/object.bin\n" <>
+        "\n" <>
+        "content-encoding:aws-chunked\n" <>
+        "content-length:" <>
+        Integer.to_string(signed.content_length) <>
+        "\n" <>
+        "host:bucket.s3.us-east-1.amazonaws.com\n" <>
+        "x-amz-content-sha256:STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER\n" <>
+        "x-amz-date:" <>
+        amz_date <>
+        "\n" <>
+        "x-amz-decoded-content-length:" <>
+        Integer.to_string(byte_size(body)) <>
+        "\n" <>
+        "x-amz-trailer:x-amz-checksum-crc32c,x-amz-checksum-sha256\n" <>
+        "\n" <>
+        "content-encoding;content-length;host;x-amz-content-sha256;" <>
+        "x-amz-date;x-amz-decoded-content-length;x-amz-trailer\n" <>
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+
+    canonical_request_sha256 =
+      :crypto.hash(:sha256, canonical_request) |> Base.encode16(case: :lower)
+
+    seed_sts =
+      "AWS4-HMAC-SHA256\n" <>
+        amz_date <> "\n" <> scope <> "\n" <> canonical_request_sha256
+
+    seed_sig =
+      :crypto.mac(:hmac, :sha256, signing_key, seed_sts) |> Base.encode16(case: :lower)
+
+    assert signed.headers["x-amz-trailer"] == "x-amz-checksum-crc32c,x-amz-checksum-sha256"
+    assert signed.headers["x-amz-content-sha256"] == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+
+    assert signed.headers["authorization"] ==
+             "AWS4-HMAC-SHA256 Credential=" <>
+               access_key <>
+               "/" <>
+               scope <>
+               ",SignedHeaders=content-encoding;content-length;host;x-amz-content-sha256;" <>
+               "x-amz-date;x-amz-decoded-content-length;x-amz-trailer,Signature=" <> seed_sig
+
+    # Recompute chunk 1 (8192 bytes = 0x2000), chunk 2 (808 bytes = 0x328), and final 0-byte chunk.
+    chunk1_sha256 = :crypto.hash(:sha256, chunk1) |> Base.encode16(case: :lower)
+
+    chunk1_sts =
+      "AWS4-HMAC-SHA256-PAYLOAD\n" <>
+        amz_date <>
+        "\n" <> scope <> "\n" <> seed_sig <> "\n" <> empty_sha256 <> "\n" <> chunk1_sha256
+
+    chunk1_sig =
+      :crypto.mac(:hmac, :sha256, signing_key, chunk1_sts) |> Base.encode16(case: :lower)
+
+    chunk2_sha256 = :crypto.hash(:sha256, chunk2) |> Base.encode16(case: :lower)
+
+    chunk2_sts =
+      "AWS4-HMAC-SHA256-PAYLOAD\n" <>
+        amz_date <>
+        "\n" <> scope <> "\n" <> chunk1_sig <> "\n" <> empty_sha256 <> "\n" <> chunk2_sha256
+
+    chunk2_sig =
+      :crypto.mac(:hmac, :sha256, signing_key, chunk2_sts) |> Base.encode16(case: :lower)
+
+    final_chunk_sts =
+      "AWS4-HMAC-SHA256-PAYLOAD\n" <>
+        amz_date <>
+        "\n" <> scope <> "\n" <> chunk2_sig <> "\n" <> empty_sha256 <> "\n" <> empty_sha256
+
+    final_chunk_sig =
+      :crypto.mac(:hmac, :sha256, signing_key, final_chunk_sts) |> Base.encode16(case: :lower)
+
+    # Recompute the trailer string-to-sign and signature per the AWS trailing-headers layout:
+    # AWS4-HMAC-SHA256-TRAILER, amz_date, scope, previous signature, hex SHA-256 of canonical `name:value\n` block.
+    canonical_trailers =
+      "x-amz-checksum-crc32c:" <>
+        crc32c_val <>
+        "\n" <>
+        "x-amz-checksum-sha256:" <> sha256_val <> "\n"
+
+    canonical_trailers_sha256 =
+      :crypto.hash(:sha256, canonical_trailers) |> Base.encode16(case: :lower)
+
+    trailer_sts =
+      "AWS4-HMAC-SHA256-TRAILER\n" <>
+        amz_date <>
+        "\n" <> scope <> "\n" <> final_chunk_sig <> "\n" <> canonical_trailers_sha256
+
+    trailer_sig =
+      :crypto.mac(:hmac, :sha256, signing_key, trailer_sts) |> Base.encode16(case: :lower)
+
+    expected_final_and_trailers =
+      "0;chunk-signature=" <>
+        final_chunk_sig <>
+        "\r\n" <>
+        "x-amz-checksum-crc32c:" <>
+        crc32c_val <>
+        "\r\n" <>
+        "x-amz-checksum-sha256:" <>
+        sha256_val <>
+        "\r\n" <>
+        "x-amz-trailer-signature:" <> trailer_sig <> "\r\n\r\n"
+
+    expected_wire =
+      "2000;chunk-signature=" <>
+        chunk1_sig <>
+        "\r\n" <>
+        chunk1 <>
+        "\r\n" <>
+        "328;chunk-signature=" <>
+        chunk2_sig <>
+        "\r\n" <>
+        chunk2 <>
+        "\r\n" <>
+        expected_final_and_trailers
+
+    wire = signed.body |> Enum.to_list() |> IO.iodata_to_binary()
+
+    assert String.ends_with?(wire, expected_final_and_trailers)
+    assert wire == expected_wire
+    assert byte_size(wire) == signed.content_length
+  end
+
   test "SigV4a chunked upload verifies against aws-c-auth constants and public key" do
     body = :binary.copy("a", 65 * 1024)
 
@@ -522,6 +693,55 @@ defmodule AWSAuth.S3ChunkedTest do
     refute signed.headers["authorization"] == "stale"
     refute signed.headers["x-amz-content-sha256"] == "stale"
     refute signed.headers["x-amz-date"] == "20000101T000000Z"
+  end
+
+  test "supports S3 Express session token options and preserves default session header" do
+    creds = %Credentials{
+      access_key_id: "AKIDEXAMPLE",
+      secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      session_token: "EXPRESS-SESSION-TOKEN",
+      region: "us-east-1"
+    }
+
+    express_url =
+      "https://bucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/chunkObject.txt"
+
+    for opt <- [auth_scheme: :s3express_session, s3express_session: true] do
+      signed =
+        S3Chunked.sign_request(
+          creds,
+          "PUT",
+          express_url,
+          "hello",
+          [opt, timestamp: ~N[2015-08-30 12:36:00]]
+        )
+
+      assert signed.headers["x-amz-s3session-token"] == "EXPRESS-SESSION-TOKEN"
+      refute Map.has_key?(signed.headers, "x-amz-security-token")
+
+      [_, signed_headers_str] =
+        Regex.run(~r/SignedHeaders=([^,]+),/, signed.headers["authorization"])
+
+      signed_header_list = String.split(signed_headers_str, ";")
+      assert "x-amz-s3session-token" in signed_header_list
+      refute "x-amz-security-token" in signed_header_list
+      assert signed.headers["authorization"] =~ "/20150830/us-east-1/s3express/aws4_request"
+    end
+
+    default_signed =
+      S3Chunked.sign_request(creds, "PUT", express_url, "hello",
+        timestamp: ~N[2015-08-30 12:36:00]
+      )
+
+    assert default_signed.headers["x-amz-security-token"] == "EXPRESS-SESSION-TOKEN"
+    refute Map.has_key?(default_signed.headers, "x-amz-s3session-token")
+
+    [_, default_signed_headers_str] =
+      Regex.run(~r/SignedHeaders=([^,]+),/, default_signed.headers["authorization"])
+
+    default_header_list = String.split(default_signed_headers_str, ";")
+    assert "x-amz-security-token" in default_header_list
+    refute "x-amz-s3session-token" in default_header_list
   end
 
   defp authorization_signature(authorization) do

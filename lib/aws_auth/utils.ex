@@ -26,6 +26,22 @@ defmodule AWSAuth.Utils do
 
   def s3_family?(_service), do: false
 
+  @doc false
+  def s3express_session?(opts) when is_list(opts) do
+    Keyword.get(opts, :auth_scheme) == :s3express_session or
+      Keyword.get(opts, :s3express_session, false) == true
+  end
+
+  @doc false
+  def session_token_header(opts) when is_list(opts) do
+    if s3express_session?(opts), do: "x-amz-s3session-token", else: "x-amz-security-token"
+  end
+
+  @doc false
+  def session_token_param(opts) when is_list(opts) do
+    if s3express_session?(opts), do: "X-Amz-S3session-Token", else: "X-Amz-Security-Token"
+  end
+
   @doc """
   Returns `true` if `host` is an AWS S3 Multi-Region Access Point (MRAP)
   endpoint hostname (`<alias>.accesspoint.s3-global...`).
@@ -83,7 +99,8 @@ defmodule AWSAuth.Utils do
   def normalize_headers(headers) when is_map(headers) do
     headers
     |> Enum.map(fn {key, value} ->
-      {normalize_header_name!(key), normalize_entry_value(value)}
+      name = normalize_header_name!(key)
+      {name, normalize_entry_value(value, name)}
     end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Map.new(fn {name, values} ->
@@ -101,7 +118,8 @@ defmodule AWSAuth.Utils do
   def normalize_headers(headers) when is_list(headers) do
     headers
     |> Enum.map(fn {key, value} ->
-      {normalize_header_name!(key), normalize_entry_value(value)}
+      name = normalize_header_name!(key)
+      {name, normalize_entry_value(value, name)}
     end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Map.new(fn {name, values} -> {name, Enum.join(values, ",")} end)
@@ -122,14 +140,50 @@ defmodule AWSAuth.Utils do
 
   @doc """
   Raises `ArgumentError` unless `access_key` and `secret_key` are non-empty
-  binaries. The message never includes either value.
+  binaries and `access_key` contains only valid credential bytes. The message
+  never includes either value.
   """
   def validate_credentials!(access_key, secret_key) do
     if !(is_binary(access_key) and access_key != "") do
       raise ArgumentError, "AWS access key ID is missing; expected a non-empty string"
     end
 
+    validate_signing_field!(access_key, :access_key_id)
     validate_secret_key!(secret_key)
+  end
+
+  @doc """
+  Raises `ArgumentError` unless `value` is a non-empty binary of printable ASCII
+  bytes (`0x21..0x7E`) without `"/"` or `","`.
+  The message names the field and does not echo the value.
+  """
+  def validate_signing_field!(value, field) when field in [:region, :service, :access_key_id] do
+    disallowed = [?/, ?,]
+
+    valid? =
+      is_binary(value) and
+        value != "" and
+        not Enum.any?(:binary.bin_to_list(value), fn byte ->
+          byte not in 0x21..0x7E or byte in disallowed
+        end)
+
+    if !valid? do
+      raise ArgumentError, invalid_signing_field_message(field)
+    end
+
+    value
+  end
+
+  defp invalid_signing_field_message(:access_key_id) do
+    "AWS access key ID must contain only printable ASCII characters without whitespace, \"/\", or \",\""
+  end
+
+  defp invalid_signing_field_message(:region) do
+    "AWS region must be a non-empty string of printable ASCII characters without whitespace, \"/\", or \",\""
+  end
+
+  defp invalid_signing_field_message(:service) do
+    "AWS service must be a non-empty string of printable ASCII characters without whitespace, \"/\", or \",\""
   end
 
   @doc """
@@ -145,6 +199,74 @@ defmodule AWSAuth.Utils do
   end
 
   @doc """
+  Raises `ArgumentError` unless `session_token` is `nil` or a binary. The
+  message never includes the value.
+  """
+  def validate_session_token!(nil), do: :ok
+  def validate_session_token!(token) when is_binary(token), do: :ok
+
+  def validate_session_token!(_other) do
+    raise ArgumentError, "AWS session token must be a string or nil"
+  end
+
+  @doc """
+  Validates a keyword list of options against `schema` (a list of allowed atom
+  keys or `{key, default}` pairs) without including option values in error
+  messages.
+
+  Raises `ArgumentError` naming only unknown or duplicated keys, or a fixed
+  message if `opts` is not a keyword list.
+  """
+  def validate_options!(opts, schema) when is_list(opts) and is_list(schema) do
+    if !Keyword.keyword?(opts) do
+      raise ArgumentError, "expected options to be a keyword list"
+    end
+
+    allowed_keys =
+      Enum.map(schema, fn
+        {key, _default} when is_atom(key) -> key
+        key when is_atom(key) -> key
+      end)
+
+    allowed_set = MapSet.new(allowed_keys)
+
+    {_seen, unknown, duplicated} =
+      Enum.reduce(opts, {MapSet.new(), [], []}, fn {key, _value}, {seen, unknown, duplicated} ->
+        cond do
+          not MapSet.member?(allowed_set, key) ->
+            {seen, [key | unknown], duplicated}
+
+          MapSet.member?(seen, key) ->
+            {seen, unknown, [key | duplicated]}
+
+          true ->
+            {MapSet.put(seen, key), unknown, duplicated}
+        end
+      end)
+
+    unknown = unknown |> Enum.reverse() |> Enum.uniq()
+    duplicated = duplicated |> Enum.reverse() |> Enum.uniq()
+
+    if unknown != [] do
+      raise ArgumentError,
+            "unknown keys #{inspect(unknown)}, valid keys are: #{inspect(allowed_keys)}"
+    end
+
+    if duplicated != [] do
+      raise ArgumentError, "duplicate keys #{inspect(duplicated)}"
+    end
+
+    Enum.reduce(schema, opts, fn
+      {key, default}, acc -> Keyword.put_new(acc, key, default)
+      _key, acc -> acc
+    end)
+  end
+
+  def validate_options!(_opts, schema) when is_list(schema) do
+    raise ArgumentError, "expected options to be a keyword list"
+  end
+
+  @doc """
   Raises `ArgumentError` unless `uri` has a host and an `http`, `https`, `ws` or
   `wss` scheme. A URL passed without a scheme parses with no host, and a
   scheme-relative or other-scheme URL cannot be sent as a signed AWS request.
@@ -157,11 +279,11 @@ defmodule AWSAuth.Utils do
           "cannot sign a URL without a host; pass an absolute http(s) or ws(s) URL"
   end
 
-  defp normalize_entry_value(values) when is_list(values) do
-    Enum.map_join(values, ",", &normalize_header_value/1)
+  defp normalize_entry_value(values, name) when is_list(values) do
+    Enum.map_join(values, ",", &normalize_header_value(&1, name))
   end
 
-  defp normalize_entry_value(value), do: normalize_header_value(value)
+  defp normalize_entry_value(value, name), do: normalize_header_value(value, name)
 
   @doc """
   Splits normalized headers into `{to_sign, passthrough}` maps based on the
@@ -210,23 +332,50 @@ defmodule AWSAuth.Utils do
   end
 
   @doc """
-  Normalizes a single header value by trimming and collapsing runs of ASCII
-  whitespace (`[ \\t\\r\\n\\f\\v]+`) into a single space.
+  Validates and normalizes a single header value by refusing C0 control bytes
+  other than HTAB (`0x09`) and DEL (`0x7F`), then trimming and collapsing runs
+  of SP and HTAB (`[ \\t]+`) into a single space per AWS Signature Version 4
+  canonicalization and RFC 9110 field-value rules.
   """
-  def normalize_header_value(value) do
+  def normalize_header_value(value, header_name \\ nil) do
+    value = to_string(value)
+    validate_header_value!(value, header_name)
+
     value
-    |> to_string()
-    |> then(&Regex.replace(~r/[ \t\r\n\f\v]+/, &1, " "))
+    |> then(&Regex.replace(~r/[ \t]+/, &1, " "))
     |> String.trim(" ")
   end
 
+  defp validate_header_value!(value, header_name) do
+    if has_invalid_header_value_byte?(value) do
+      if header_name do
+        raise ArgumentError,
+              "invalid control byte in header value for #{inspect(header_name)}"
+      else
+        raise ArgumentError, "invalid control byte in header value"
+      end
+    end
+
+    :ok
+  end
+
+  defp has_invalid_header_value_byte?(<<>>), do: false
+
+  defp has_invalid_header_value_byte?(<<byte, rest::binary>>) do
+    if (byte <= 0x1F and byte != 0x09) or byte == 0x7F do
+      true
+    else
+      has_invalid_header_value_byte?(rest)
+    end
+  end
+
   @doc """
-  Normalizes header values by collapsing runs of ASCII whitespace into a single space.
-  This is required by AWS Signature V4 specification.
+  Normalizes header values by validating field bytes and collapsing runs of SP
+  and HTAB into a single space per AWS Signature Version 4 canonicalization.
   """
   def normalize_header_values(headers) do
     Map.new(headers, fn {key, value} ->
-      {key, normalize_header_value(value)}
+      {key, normalize_header_value(value, key)}
     end)
   end
 
@@ -290,7 +439,8 @@ defmodule AWSAuth.Utils do
     sorted_headers =
       headers
       |> Enum.map(fn {key, value} ->
-        {String.downcase(to_string(key), :ascii), normalize_header_value(value)}
+        name = String.downcase(to_string(key), :ascii)
+        {name, normalize_header_value(value, name)}
       end)
       |> Enum.sort_by(&elem(&1, 0))
 
@@ -484,34 +634,160 @@ defmodule AWSAuth.Utils do
     end
   end
 
-  defp parse_aws_endpoint(parts, partition) do
-    case last_index(parts, &s3_service_label?/1) do
-      nil ->
-        parse_legacy_s3_or_service(parts, partition)
+  @aws_region_regex ~r/\A[a-z]{2,4}(?:-[a-z]+)+-\d+\z/
+  @s3express_zonal_regex ~r/\As3express-(?:fips-)?[a-z]+\d+(?:-[a-z]+\d+)*-az\d+(?:-fips)?\z/
 
-      index ->
-        service = parts |> Enum.at(index) |> s3_service_name()
-        {service, s3_region(Enum.drop(parts, index + 1))}
+  defp parse_aws_endpoint(parts, partition) do
+    cond do
+      parts == [] or not Enum.all?(parts, &dns_label?/1) ->
+        {nil, nil}
+
+      s3_website_endpoint?(parts) ->
+        {nil, nil}
+
+      true ->
+        case parse_s3_endpoint(Enum.reverse(parts), partition) do
+          {:ok, result} -> result
+          :error -> parse_regional_service(parts, partition)
+        end
     end
   end
 
-  defp parse_legacy_s3_or_service(parts, partition) do
-    case last_index(parts, &legacy_s3_label?/1) do
-      nil -> parse_regional_service(parts, partition)
-      index -> {"s3", legacy_s3_region(Enum.drop(parts, index))}
+  defp s3_website_endpoint?(parts) do
+    case Enum.reverse(parts) do
+      ["s3-website-" <> _rest | _] -> true
+      [_region, "s3-website" | _] -> true
+      _other -> false
     end
+  end
+
+  # Recognizes documented S3 endpoint forms anchored to the full host (all
+  # labels before the AWS partition suffix, reversed from right to left).
+  defp parse_s3_endpoint(["s3-global", "accesspoint", _alias | _more], _partition),
+    do: {:ok, {"s3", nil}}
+
+  defp parse_s3_endpoint(["dualstack", "s3-global", "accesspoint", _alias | _more], _partition),
+    do: {:ok, {"s3", nil}}
+
+  defp parse_s3_endpoint(["s3" | _bucket_labels], :aws), do: {:ok, {"s3", "us-east-1"}}
+  defp parse_s3_endpoint(["s3-external-1" | _bucket_labels], :aws), do: {:ok, {"s3", "us-east-1"}}
+
+  defp parse_s3_endpoint(["aws-global", label | _bucket_labels], :aws)
+       when label in ["s3", "s3-fips"], do: {:ok, {"s3", "us-east-1"}}
+
+  defp parse_s3_endpoint(["s3-accelerate", _bucket | _more], :aws), do: {:ok, {"s3", nil}}
+
+  defp parse_s3_endpoint(["dualstack", "s3-accelerate", _bucket | _more], :aws),
+    do: {:ok, {"s3", nil}}
+
+  defp parse_s3_endpoint(["s3-" <> region | _bucket_labels], _partition) do
+    if aws_region?(region), do: {:ok, {"s3", region}}, else: :error
+  end
+
+  defp parse_s3_endpoint([region | tail], _partition) do
+    if aws_region?(region) do
+      match_regional_s3_tail(tail, region)
+    else
+      :error
+    end
+  end
+
+  defp parse_s3_endpoint(_rev, _partition), do: :error
+
+  defp match_regional_s3_tail(["dualstack", "fips", label | prefix], region),
+    do: match_s3_service(label, :fips_dualstack, prefix, region)
+
+  defp match_regional_s3_tail(["fips", "dualstack", label | prefix], region),
+    do: match_s3_service(label, :fips_dualstack, prefix, region)
+
+  defp match_regional_s3_tail(["dualstack", label | prefix], region),
+    do: match_s3_service(label, :dualstack, prefix, region)
+
+  defp match_regional_s3_tail(["fips", label | prefix], region),
+    do: match_s3_service(label, :fips, prefix, region)
+
+  defp match_regional_s3_tail([label | prefix], region),
+    do: match_s3_service(label, :plain, prefix, region)
+
+  defp match_regional_s3_tail([], _region), do: :error
+
+  defp match_s3_service("s3", _mode, _prefix, region), do: {:ok, {"s3", region}}
+
+  defp match_s3_service("s3-fips", mode, _prefix, region) when mode in [:plain, :dualstack],
+    do: {:ok, {"s3", region}}
+
+  defp match_s3_service("s3-dualstack", mode, _prefix, region) when mode in [:plain, :fips],
+    do: {:ok, {"s3", region}}
+
+  defp match_s3_service("s3-control", _mode, prefix, region) when length(prefix) <= 1,
+    do: {:ok, {"s3", region}}
+
+  defp match_s3_service("s3-control-fips", mode, prefix, region)
+       when mode in [:plain, :dualstack] and length(prefix) <= 1, do: {:ok, {"s3", region}}
+
+  defp match_s3_service("s3-accesspoint", _mode, [_ap], region), do: {:ok, {"s3", region}}
+
+  defp match_s3_service("s3-accesspoint-fips", mode, [_ap], region)
+       when mode in [:plain, :dualstack], do: {:ok, {"s3", region}}
+
+  defp match_s3_service("s3-outposts", _mode, prefix, region) when length(prefix) <= 2,
+    do: {:ok, {"s3-outposts", region}}
+
+  defp match_s3_service("s3-outposts-fips", mode, prefix, region)
+       when mode in [:plain, :dualstack] and length(prefix) <= 2,
+       do: {:ok, {"s3-outposts", region}}
+
+  defp match_s3_service("s3-object-lambda", _mode, prefix, region) when length(prefix) <= 1,
+    do: {:ok, {"s3-object-lambda", region}}
+
+  defp match_s3_service("s3-object-lambda-fips", mode, prefix, region)
+       when mode in [:plain, :dualstack] and length(prefix) <= 1,
+       do: {:ok, {"s3-object-lambda", region}}
+
+  defp match_s3_service("s3express-control", _mode, [], region), do: {:ok, {"s3express", region}}
+
+  defp match_s3_service("s3express-control-fips", mode, [], region)
+       when mode in [:plain, :dualstack], do: {:ok, {"s3express", region}}
+
+  defp match_s3_service(label, mode, prefix, region) when length(prefix) <= 1 do
+    if Regex.match?(@s3express_zonal_regex, label) and
+         (not String.contains?(label, "-fips") or mode in [:plain, :dualstack]) do
+      {:ok, {"s3express", region}}
+    else
+      :error
+    end
+  end
+
+  defp match_s3_service(_label, _mode, _prefix, _region), do: :error
+
+  defp aws_region?(label), do: Regex.match?(@aws_region_regex, label)
+
+  defp s3_reserved_label?(label) do
+    label == "s3" or
+      String.starts_with?(label, "s3-") or
+      String.starts_with?(label, "s3express-")
   end
 
   defp parse_regional_service([service], partition) do
     normalized = strip_fips(service)
     signing_name = AWSAuth.SigningNames.get(normalized, normalized)
-    {signing_name, global_region_for(signing_name, partition)}
+
+    if s3_family?(signing_name) or s3_reserved_label?(normalized) do
+      {nil, nil}
+    else
+      {signing_name, global_region_for(signing_name, partition)}
+    end
   end
 
   defp parse_regional_service([service, region], partition) do
     normalized = strip_fips(service)
     signing_name = AWSAuth.SigningNames.get(normalized, normalized)
-    {signing_name, normalize_region_label(region, signing_name, partition)}
+
+    if s3_family?(signing_name) or s3_reserved_label?(normalized) or s3_reserved_label?(region) do
+      {nil, nil}
+    else
+      {signing_name, normalize_region_label(region, signing_name, partition)}
+    end
   end
 
   defp parse_regional_service([_first, _second | _rest] = parts, partition) do
@@ -525,14 +801,23 @@ defmodule AWSAuth.Utils do
     case normalized_labels do
       [single] ->
         signing_name = AWSAuth.SigningNames.get(single, single)
-        {signing_name, normalize_region_label(region, signing_name, partition)}
+
+        if s3_family?(signing_name) or s3_reserved_label?(single) or s3_reserved_label?(region) do
+          {nil, nil}
+        else
+          {signing_name, normalize_region_label(region, signing_name, partition)}
+        end
 
       multiple ->
         prefix = Enum.join(multiple, ".")
 
         case AWSAuth.SigningNames.fetch(prefix) do
           {:ok, signing_name} ->
-            {signing_name, normalize_region_label(region, signing_name, partition)}
+            if s3_family?(signing_name) or s3_reserved_label?(region) do
+              {nil, nil}
+            else
+              {signing_name, normalize_region_label(region, signing_name, partition)}
+            end
 
           :error ->
             {nil, nil}
@@ -543,10 +828,6 @@ defmodule AWSAuth.Utils do
   defp parse_regional_service(_parts, _partition), do: {nil, nil}
 
   defp strip_fips(label), do: String.trim_trailing(label, "-fips")
-
-  defp normalize_region_label(region) do
-    normalize_region_label(region, nil, :aws)
-  end
 
   defp normalize_region_label(region, signing_name, partition)
        when region in ["global", "aws-global", "aws-cn-global"] do
@@ -570,57 +851,4 @@ defmodule AWSAuth.Utils do
   defp global_region_for(service, :aws_cn) when service in ["iam", "support"], do: "cn-north-1"
   defp global_region_for(_signing_name, :aws_cn), do: "cn-northwest-1"
   defp global_region_for(_signing_name, _partition), do: "us-east-1"
-
-  defp s3_service_label?(label), do: s3_service_name(label) != nil
-
-  defp s3_service_name(label) do
-    case strip_fips(label) do
-      "s3" -> "s3"
-      "s3-control" -> "s3"
-      "s3-accesspoint" -> "s3"
-      "s3-outposts" -> "s3-outposts"
-      "s3-object-lambda" -> "s3-object-lambda"
-      "s3express-control" -> "s3express"
-      "s3express-" <> _az -> "s3express"
-      _other -> nil
-    end
-  end
-
-  defp s3_region([]), do: "us-east-1"
-  defp s3_region([region]), do: normalize_region_label(region)
-  defp s3_region(["dualstack", region]), do: normalize_region_label(region)
-  defp s3_region(["fips", region]), do: normalize_region_label(region)
-  defp s3_region(["fips", "dualstack", region]), do: normalize_region_label(region)
-  defp s3_region(["dualstack", "fips", region]), do: normalize_region_label(region)
-  defp s3_region(_parts), do: nil
-
-  defp legacy_s3_region(["s3-" <> variant, region]) when variant in ["fips", "dualstack"],
-    do: normalize_region_label(region)
-
-  defp legacy_s3_region(["s3-" <> variant, "dualstack", region])
-       when variant in ["fips", "dualstack"], do: normalize_region_label(region)
-
-  defp legacy_s3_region(["s3-accelerate" | _rest]), do: nil
-  defp legacy_s3_region(["s3-global" | _rest]), do: nil
-  defp legacy_s3_region(["s3-external-1"]), do: "us-east-1"
-  defp legacy_s3_region(["s3-" <> region]), do: normalize_region_label(region)
-  defp legacy_s3_region(_parts), do: nil
-
-  defp legacy_s3_label?(label)
-       when label in ["s3-fips", "s3-dualstack", "s3-accelerate", "s3-global"], do: true
-
-  # Static website endpoints (`<bucket>.s3-website-<region>`) are not S3 API
-  # endpoints and do not accept SigV4.
-  defp legacy_s3_label?("s3-website" <> _rest), do: false
-
-  defp legacy_s3_label?("s3-" <> region), do: Regex.match?(~r/^[a-z0-9-]+-\d$/, region)
-  defp legacy_s3_label?(_label), do: false
-
-  defp last_index(parts, predicate) do
-    parts
-    |> Enum.with_index()
-    |> Enum.reduce(nil, fn {part, index}, found_index ->
-      if predicate.(part), do: index, else: found_index
-    end)
-  end
 end

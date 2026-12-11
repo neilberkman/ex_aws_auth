@@ -22,7 +22,11 @@ defmodule AWSAuth.S3Chunked do
 
       Req.put!(signed.url, headers: signed.headers, body: signed.body)
 
-  The returned request is already signed; do not also attach `AWSAuth.Req`.
+  The returned request is signed once (with a fixed timestamp and seed
+  signature); do not also attach `AWSAuth.Req`. Enabling `Req` retries replays
+  the same `authorization`, `x-amz-date`, and chunk signatures on each attempt,
+  which succeeds only until the server's clock-skew window closes. To re-sign
+  with a fresh timestamp on retry, call `sign_request/5` again for each attempt.
   """
 
   alias AWSAuth.Credentials
@@ -90,15 +94,23 @@ defmodule AWSAuth.S3Chunked do
       resolved region (raising `ArgumentError` if none is available).
       A caller-provided region-set header is trusted signing input; pass this
       option explicitly when application configuration must take precedence.
+    * `:auth_scheme` - authentication scheme (`:sigv4` or `:s3express_session`;
+      when `:s3express_session`, sends and signs the session token as
+      `x-amz-s3session-token` instead of `x-amz-security-token`, default:
+      `:sigv4`)
+    * `:s3express_session` - boolean shorthand equivalent to
+      `auth_scheme: :s3express_session` when `true` (default: `false`)
 
   The body raises if the enumerable produces a different number of raw bytes
   than `:decoded_content_length`.
   """
   @spec sign_request(Credentials.t(), String.t(), String.t(), term(), keyword()) :: t()
-  def sign_request(%Credentials{} = credentials, http_method, url, body, opts \\ [])
+  def sign_request(credentials, http_method, url, body, opts \\ [])
+
+  def sign_request(%Credentials{} = credentials, http_method, url, body, opts)
       when is_list(opts) do
     opts =
-      Keyword.validate!(opts, [
+      Utils.validate_options!(opts, [
         :headers,
         :region,
         :service,
@@ -108,13 +120,20 @@ defmodule AWSAuth.S3Chunked do
         :allow_small_chunks,
         :trailers,
         :signature_version,
-        :region_set
+        :region_set,
+        :auth_scheme,
+        :s3express_session
       ])
 
     Utils.validate_credentials!(credentials.access_key_id, credentials.secret_access_key)
+    Utils.validate_session_token!(credentials.session_token)
 
     {detected_service, _detected_region} = Utils.parse_aws_url(url)
-    service = to_string(Keyword.get(opts, :service) || detected_service || "s3")
+
+    service =
+      (Keyword.get(opts, :service) || detected_service || "s3")
+      |> to_string()
+      |> Utils.validate_signing_field!(:service)
 
     if !Utils.s3_family?(service) do
       raise ArgumentError,
@@ -130,10 +149,14 @@ defmodule AWSAuth.S3Chunked do
           opts
           |> Keyword.get(:region)
           |> AWSAuth.resolve_region(url, credentials)
+          |> Utils.validate_signing_field!(:region)
           |> String.downcase()
 
         :sigv4a ->
-          Keyword.get(opts, :region)
+          case Keyword.get(opts, :region) do
+            r when is_binary(r) and r != "" -> Utils.validate_signing_field!(r, :region)
+            other -> other
+          end
       end
 
     timestamp = opts |> Keyword.get(:timestamp, DateTime.utc_now()) |> to_naive()
@@ -181,15 +204,16 @@ defmodule AWSAuth.S3Chunked do
     payload_mode = if map_size(trailers) == 0, do: :streaming, else: :streaming_trailer
 
     signing_opts =
-      [
-        headers: headers,
-        payload: payload_mode,
-        timestamp: timestamp,
-        signature_version: signature_version,
-        return_format: :map
-      ]
-      |> maybe_put_opt(:region, region)
-      |> maybe_put_opt(:region_set, Keyword.get(opts, :region_set))
+      ([
+         headers: headers,
+         payload: payload_mode,
+         timestamp: timestamp,
+         signature_version: signature_version,
+         return_format: :map
+       ]
+       |> maybe_put_opt(:region, region)
+       |> maybe_put_opt(:region_set, Keyword.get(opts, :region_set))) ++
+        Keyword.take(opts, [:auth_scheme, :s3express_session])
 
     signed_headers =
       AWSAuth.sign_authorization_header(
@@ -234,6 +258,15 @@ defmodule AWSAuth.S3Chunked do
     }
   end
 
+  def sign_request(credentials, _http_method, _url, _body, _opts)
+      when not is_struct(credentials, Credentials) do
+    raise ArgumentError, "expected credentials to be an %AWSAuth.Credentials{} struct"
+  end
+
+  def sign_request(%Credentials{}, _http_method, _url, _body, _opts) do
+    raise ArgumentError, "expected options to be a keyword list"
+  end
+
   @doc """
   Returns the encoded body length for a deterministic signed stream.
 
@@ -257,7 +290,7 @@ defmodule AWSAuth.S3Chunked do
 
   def encoded_content_length(decoded_length, chunk_size, signature_version, trailers, opts)
       when is_integer(decoded_length) and decoded_length >= 0 and is_list(opts) do
-    opts = Keyword.validate!(opts, allow_small_chunks: false)
+    opts = Utils.validate_options!(opts, allow_small_chunks: false)
     allow_small_chunks = normalize_allow_small_chunks!(opts[:allow_small_chunks])
     chunk_size = normalize_chunk_size!(chunk_size, allow_small_chunks)
     signature_version = Signature.normalize_version!(signature_version)
@@ -290,9 +323,9 @@ defmodule AWSAuth.S3Chunked do
     full_length + remainder_length + final_length
   end
 
-  def encoded_content_length(decoded_length, _chunk_size, _signature_version, _trailers, opts)
+  def encoded_content_length(decoded_length, _chunk_size, _signature_version, _trailers, _opts)
       when is_integer(decoded_length) and decoded_length >= 0 do
-    raise ArgumentError, "opts must be a keyword list, got: #{inspect(opts)}"
+    raise ArgumentError, "expected options to be a keyword list"
   end
 
   def encoded_content_length(decoded_length, _chunk_size, _signature_version, _trailers, _opts) do
@@ -605,4 +638,44 @@ defmodule AWSAuth.S3Chunked do
   defp to_naive(other) do
     raise ArgumentError, ":timestamp must be a DateTime or NaiveDateTime, got: #{inspect(other)}"
   end
+end
+
+defimpl Inspect, for: AWSAuth.S3Chunked do
+  @redacted_headers MapSet.new([
+                      "authorization",
+                      "x-amz-security-token",
+                      "x-amz-s3session-token"
+                    ])
+
+  def inspect(%AWSAuth.S3Chunked{} = chunked, opts) do
+    redacted = %{chunked | headers: redact_headers(chunked.headers)}
+    Inspect.Any.inspect(redacted, opts)
+  end
+
+  defp redact_headers(headers) when is_map(headers) do
+    Map.new(headers, fn {key, value} -> {key, maybe_redact(key, value)} end)
+  end
+
+  defp redact_headers(headers) when is_list(headers) do
+    Enum.map(headers, fn
+      {key, value} -> {key, maybe_redact(key, value)}
+      other -> other
+    end)
+  end
+
+  defp redact_headers(other), do: other
+
+  defp maybe_redact(key, value) do
+    if redacted_header?(key), do: "[REDACTED]", else: value
+  end
+
+  defp redacted_header?(key) when is_binary(key) or is_atom(key) do
+    down = key |> to_string() |> String.downcase(:ascii)
+
+    MapSet.member?(@redacted_headers, down) or
+      String.starts_with?(down, "x-amz-server-side-encryption-customer-key") or
+      String.starts_with?(down, "x-amz-copy-source-server-side-encryption-customer-key")
+  end
+
+  defp redacted_header?(_key), do: false
 end

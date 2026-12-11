@@ -31,11 +31,12 @@ defmodule AWSAuth.QueryParameters do
         opts \\ []
       ) do
     AWSAuth.Utils.validate_credentials!(access_key, secret_key)
+    AWSAuth.Utils.validate_session_token!(session_token)
     uri = URI.parse(url)
     AWSAuth.Utils.validate_host!(uri)
 
     http_method = String.upcase(http_method)
-    service = to_string(service)
+    service = service |> to_string() |> AWSAuth.Utils.validate_signing_field!(:service)
 
     unsigned_headers = Keyword.get(opts, :unsigned_headers, [])
     expires_in = opts |> Keyword.get(:expires_in, 900) |> normalize_expires_in!()
@@ -94,14 +95,7 @@ defmodule AWSAuth.QueryParameters do
         region
       )
 
-    s3express_session =
-      Keyword.get(opts, :auth_scheme) == :s3express_session or
-        Keyword.get(opts, :s3express_session, false) == true
-
-    token_param =
-      if s3express_session,
-        do: "X-Amz-S3session-Token",
-        else: "X-Amz-Security-Token"
+    token_param = AWSAuth.Utils.session_token_param(opts)
 
     params =
       if session_token do
@@ -156,10 +150,17 @@ defmodule AWSAuth.QueryParameters do
     [{key, value} | Enum.reject(params, fn {existing_key, _value} -> existing_key == key end)]
   end
 
-  defp normalize_region(region, :sigv4, _uri), do: String.downcase(region)
+  defp normalize_region(region, :sigv4, _uri) do
+    region
+    |> AWSAuth.Utils.validate_signing_field!(:region)
+    |> String.downcase()
+  end
 
-  defp normalize_region(region, :sigv4a, _uri) when is_binary(region) and region != "",
-    do: String.downcase(region)
+  defp normalize_region(region, :sigv4a, _uri) when is_binary(region) and region != "" do
+    region
+    |> AWSAuth.Utils.validate_signing_field!(:region)
+    |> String.downcase()
+  end
 
   defp normalize_region(region, :sigv4a, uri) when is_nil(region) or region == "" do
     case AWSAuth.Utils.parse_aws_url(URI.to_string(uri)) do

@@ -1,3 +1,81 @@
+## [1.9.0] - 2026-12-10
+
+### Added
+
+- `AWSAuth.S3Chunked.sign_request/5` accepts `auth_scheme: :s3express_session`
+  and `s3express_session: true`, sending and signing the session token as
+  `x-amz-s3session-token` instead of `x-amz-security-token`.
+
+### Behavior change
+
+- Header values (including session-token headers and S3 chunked trailers)
+  containing any C0 control byte other than HTAB (`0x09`) or containing DEL
+  (`0x7F`) now raise `ArgumentError` naming the header without echoing the
+  value across every signing path, while SP and HTAB runs continue to fold to a
+  single space per RFC 9110 and AWS SigV4 canonicalization (before: CR, LF, FF,
+  and VT were folded to a single space and signed, and NUL, DEL, and other C0
+  control bytes were signed unchanged; after: any C0 control byte other than
+  HTAB and DEL raises `ArgumentError` naming the header).
+- Passing a non-`%AWSAuth.Credentials{}` value (such as a plain map or keyword
+  list) to `AWSAuth.sign_authorization_header/4,5`, `AWSAuth.sign_url/4,5`,
+  `AWSAuth.S3Chunked.sign_request/4,5`, `AWSAuth.EventStream.sign_event/6,7`, or
+  `AWSAuth.EventStream.sign_message/5,6` now raises `ArgumentError` with a fixed
+  message instead of `FunctionClauseError` (before: `FunctionClauseError`
+  formatted the raw argument map in the stack trace, exposing
+  `secret_access_key` and `session_token`; after: `ArgumentError` names
+  `%AWSAuth.Credentials{}` without inspecting the argument).
+- Signing now validates bytes in `region`, `service`, and `access_key_id` across
+  header signing, query presigning, S3 chunked signing, and event-stream signing:
+  each must be printable ASCII (`0x21..0x7E`) without `"/"` or `","`
+  (before: any binary was accepted and copied into the
+  `Authorization` header or credential scope; after: `ArgumentError` is raised
+  naming the field without echoing the value).
+- `mix.exs` now declares `elixir: "~> 1.17"` (before: the package declared
+  Elixir 1.15 and later; after: it declares Elixir 1.17 and later). Elixir 1.15
+  and 1.16 run only on Erlang/OTP 26 or earlier, which has an unfixed erts
+  advisory (CVE-2026-128875), and CI no longer tests them.
+
+### Security
+
+- S3 endpoint recognition (used by
+  `AWSAuth.Req` for `redirect_trusted: true`) now anchors every pattern to the
+  full hostname and matches only documented S3 endpoint forms (virtual-hosted
+  and path-style regional, legacy global, dualstack, FIPS, access points,
+  control, Multi-Region Access Points, transfer acceleration, S3 Express zonal
+  and regional control, S3 Outposts, and S3 Object Lambda across supported AWS
+  partition suffixes). Non-S3 hosts containing an `s3` or `s3express-` label
+  (such as ELB, RDS, or S3 static website hostnames) are no longer classified
+  as S3 endpoints or re-signed on redirects.
+- Option validation in `AWSAuth.Req.attach/2`, `AWSAuth.S3Chunked.sign_request/5`,
+  and `AWSAuth.S3Chunked.encoded_content_length/5` now uses a shared validator
+  that raises `ArgumentError` naming only unknown or duplicated keys rather than
+  printing the option list (which could contain map or keyword-list credentials
+  or SSE-C key headers). `AWSAuth.Req.attach/2` converts `:credentials` to
+  `%AWSAuth.Credentials{}` before validating options, and unsupported
+  credentials or non-binary `session_token` values raise `ArgumentError` with a
+  fixed message instead of echoing the value.
+- `%AWSAuth.S3Chunked{}` now implements `Inspect` and redacts values for
+  `authorization`, `x-amz-security-token`, `x-amz-s3session-token`,
+  `x-amz-server-side-encryption-customer-key*`, and
+  `x-amz-copy-source-server-side-encryption-customer-key*` headers.
+- Document Erlang/OTP 27.3.4.21, 28.5.0.10, and 29.2 as the minimum recommended
+  runtime releases, update CI pins accordingly, and drop OTP 26 from the CI
+  matrix. These OTP releases fix CVE-2026-129343, CVE-2026-130425,
+  CVE-2026-123639, CVE-2026-128875, and CVE-2026-133565.
+
+### Documentation
+
+- Correction to the 1.7.0 release notes: two undocumented behavior changes
+  shipped in 1.7.0:
+  - Under default SigV4, `AWSAuth.Req` removes a caller-supplied
+    `x-amz-region-set` header instead of signing and forwarding it (1.6.0 signed
+    and forwarded it).
+  - Under SigV4, `AWSAuth.sign_url` drops a caller-supplied `X-Amz-Region-Set`
+    query parameter (case-insensitively) from the input URL (1.6.0 kept and
+    signed it).
+
+---
+
 ## [1.8.0] - 2026-12-05
 
 ### Added
