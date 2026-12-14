@@ -34,6 +34,10 @@ defmodule ExAWSAuth.MixProject do
     [
       # Optional: Req plugin support
       {:req, "~> 0.7", optional: true},
+      # Req's HTTP client. Not used directly; the floor keeps Req users off
+      # mint releases with open advisories (EEF-CVE-2026-144982 and five
+      # others, fixed by 1.12.0).
+      {:mint, ">= 1.12.0 and < 2.0.0", optional: true},
       {:jason, "~> 1.4", optional: true},
 
       # Dev/Test dependencies

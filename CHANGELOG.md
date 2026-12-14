@@ -1,5 +1,14 @@
 ## Unreleased
 
+### Security
+
+- Declares optional `mint >= 1.12.0 and < 2.0.0`, so applications that sign
+  through Req resolve a Mint with no open advisories. Mint 1.12.0 fixes
+  EEF-CVE-2026-144982, where a trust store holding a server's own end-entity
+  certificate let the holder of that certificate's key pass for any hostname,
+  and five client resource-exhaustion advisories (EEF-CVE-2026-134902, -140329,
+  -142018, -143856, -144881).
+
 ### Documentation
 
 - Clarified that AWS currently fixes access-key SigV4a, including SigV4a S3
