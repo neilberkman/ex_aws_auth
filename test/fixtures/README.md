@@ -1,4 +1,4 @@
-# SigV4a fixture provenance
+# Signing fixture provenance
 
 `sigv4a_vectors.json` is a compact transcription of fixtures from
 [`awslabs/aws-c-auth`](https://github.com/awslabs/aws-c-auth) at commit
@@ -18,3 +18,9 @@ This is a reviewed transcription, not a generated mirror of the full upstream
 suite. When refreshing it, record the new upstream commit here and in the JSON,
 then compare every selected case with the named source files before updating
 expected output.
+
+The SigV4 and SigV4a `get-header-value-tab` cases come from
+[`smithy-lang/smithy-rs` at `e2ee73da1d`](https://github.com/smithy-lang/smithy-rs/commit/e2ee73da1d).
+The upstream vectors were generated with the aws-c-auth signing test suite.
+The eight query ordering cases come from
+[`aws/aws-sdk-go-v2` at `715cdf0fe4`](https://github.com/aws/aws-sdk-go-v2/commit/715cdf0fe4).
