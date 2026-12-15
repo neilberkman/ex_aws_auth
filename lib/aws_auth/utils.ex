@@ -3,12 +3,15 @@ defmodule AWSAuth.Utils do
 
   @s3_signing_names ["s3", "s3-outposts", "s3-object-lambda", "s3express"]
   @default_unsigned_headers [
+    "baggage",
     "connection",
     "expect",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
     "te",
+    "traceparent",
+    "tracestate",
     "trailer",
     "transfer-encoding",
     "upgrade",

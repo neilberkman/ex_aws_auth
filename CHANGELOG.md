@@ -12,6 +12,11 @@
   [botocore payload signing](https://github.com/boto/botocore/commit/93b6a9e480)
   and [AWS SDK for Java, Use HTTPS endpoints](https://github.com/aws/aws-sdk-java-v2/blob/d393f16676/docs/BestPractices.md#use-https-endpoints).
 
+- Before, SigV4 and SigV4a signed `baggage`, `traceparent`, and `tracestate`
+  when present. After, both signers exclude these headers from the signature
+  and keep them in outgoing requests.
+  See [botocore's default unsigned headers](https://github.com/boto/botocore/commit/a3f0421189).
+
 ### Changed
 
 - The optional Mint requirement is now `>= 1.12.1 and < 2.0.0` (was
