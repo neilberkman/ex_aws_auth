@@ -48,7 +48,7 @@ if Code.ensure_loaded?(Req.Request) do
 
       * `:apply_checksum_header` - Include `x-amz-content-sha256` header (optional, default: `true`)
 
-      * `:payload` - Force `:unsigned` or `:streaming_events` payload mode (optional)
+      * `:payload` - Select `:unsigned` for HTTPS requests or streamed bodies, or `:streaming_events` for event-stream signing (optional)
 
       * `:signature_version` - `:sigv4` (default) or `:sigv4a`
 
@@ -76,8 +76,11 @@ if Code.ensure_loaded?(Req.Request) do
        not caller-supplied) so retries and trusted redirects re-sign cleanly
     4. On a cross-origin redirect, strips the signing headers, `host`, and every caller-supplied `x-amz-*` header and does not re-sign. With `redirect_trusted: true` on the request, a redirect to an `https` endpoint of the same AWS service (for example an S3 region redirect) is re-signed instead; a redirect to any other host, or to plain `http`, is still stripped. The endpoint is recognized from its hostname, so hosts that `AWSAuth` cannot map to a service (API Gateway, OpenSearch domains, Lambda function URLs, non-AWS S3-compatible servers) are never re-signed across origins.
 
-    A streamed request body is signed as `UNSIGNED-PAYLOAD`. Over `https` this is
-    automatic; over plain `http` it raises unless `payload: :unsigned` is passed.
+    Over `https`, a streamed request body is automatically signed as
+    `UNSIGNED-PAYLOAD`. For other schemes, the signer hashes in-memory bodies
+    even with `payload: :unsigned`. Streamed bodies require an explicit
+    `payload: :unsigned` opt-in because Req body streams cannot be rewound
+    after hashing. Use `AWSAuth.S3Chunked` to sign S3 uploads one chunk at a time.
 
     For S3-family services, the request path is signed as given (not
     percent-encoded once), so pass the path already percent-encoded. Because
@@ -177,6 +180,23 @@ if Code.ensure_loaded?(Req.Request) do
       raise ArgumentError, "expected options to be a keyword list"
     end
 
+    # Header names the signer regenerates on this pass. Across an origin change
+    # the previous origin's `host` goes too. A streamed body that the caller
+    # sends unsigned over plain HTTP keeps its own `UNSIGNED-PAYLOAD` header.
+    defp headers_to_replace(_req, _payload, true, prev_generated),
+      do: @credential_headers ++ ["host" | prev_generated]
+
+    defp headers_to_replace(req, payload, false, prev_generated) do
+      if keeps_unsigned_payload_header?(req, payload),
+        do: List.delete(@credential_headers, "x-amz-content-sha256") ++ prev_generated,
+        else: @credential_headers ++ prev_generated
+    end
+
+    defp keeps_unsigned_payload_header?(req, payload) do
+      req.url.scheme != "https" and payload == :unsigned and
+        Req.Request.get_header(req, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
+    end
+
     defp sign_request(req, credentials, service, explicit_region, payload_opt, signing_opts) do
       prev_generated = Req.Request.get_private(req, :aws_sigv4_generated, [])
       current_origin = request_origin(req.url)
@@ -204,21 +224,16 @@ if Code.ensure_loaded?(Req.Request) do
         |> Req.Request.put_private(:aws_sigv4_untrusted_redirect, true)
         |> Req.Request.put_private(:aws_sigv4_generated, [])
       else
-        names_to_drop =
-          if origin_changed? do
-            @credential_headers ++ ["host" | prev_generated]
-          else
-            @credential_headers ++ prev_generated
-          end
+        method = String.upcase(to_string(req.method))
+        url = URI.to_string(req.url)
+        payload = resolve_payload!(req.body, req.headers, payload_opt, req.url.scheme)
+
+        names_to_drop = headers_to_replace(req, payload, origin_changed?, prev_generated)
 
         caller_headers =
           req.headers
           |> drop_headers_case_insensitive(names_to_drop)
           |> drop_sigv4_region_set(signing_opts)
-
-        method = String.upcase(to_string(req.method))
-        url = URI.to_string(req.url)
-        payload = resolve_payload!(req.body, caller_headers, payload_opt, req.url.scheme)
 
         caller_header_names =
           caller_headers
@@ -303,25 +318,24 @@ if Code.ensure_loaded?(Req.Request) do
 
     defp resolve_payload!(_body, _headers, :streaming_events, _scheme), do: :streaming_events
 
-    defp resolve_payload!(body, _headers, :unsigned, _scheme)
+    defp resolve_payload!(body, _headers, :unsigned, "https")
          when is_nil(body) or is_binary(body) or is_list(body) do
       :unsigned
     end
 
-    defp resolve_payload!(nil, _headers, nil, _scheme), do: ""
+    defp resolve_payload!(nil, _headers, _payload_opt, _scheme), do: ""
 
-    defp resolve_payload!(body, _headers, nil, _scheme) when is_binary(body) or is_list(body),
-      do: body
+    defp resolve_payload!(body, _headers, _payload_opt, _scheme)
+         when is_binary(body) or is_list(body), do: body
 
-    defp resolve_payload!(_stream_body, headers, payload_opt, scheme) do
-      # A streamed body is sent as UNSIGNED-PAYLOAD. Over plain HTTP nothing else
-      # protects the body, so the caller has to opt in.
-      if scheme != "https" and payload_opt != :unsigned do
-        raise ArgumentError,
-              "streaming a request body over #{inspect(scheme)} sends it unsigned; " <>
-                "pass payload: :unsigned to AWSAuth.Req.attach/2 to allow this"
-      end
+    defp resolve_payload!(_stream_body, _headers, payload_opt, scheme)
+         when scheme != "https" and payload_opt != :unsigned do
+      raise ArgumentError,
+            "cannot rewind a streamed request body for signing over #{inspect(scheme)}. " <>
+              "pass payload: :unsigned to send the body unsigned, or use AWSAuth.S3Chunked to sign it chunk by chunk"
+    end
 
+    defp resolve_payload!(_stream_body, headers, _payload_opt, _scheme) do
       has_content_length? =
         Enum.any?(headers, fn {key, value} ->
           String.downcase(to_string(key), :ascii) == "content-length" and

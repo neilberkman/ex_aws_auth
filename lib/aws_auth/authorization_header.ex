@@ -1,7 +1,7 @@
 defmodule AWSAuth.AuthorizationHeader do
   @moduledoc false
 
-  # http://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html
+  # https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-auth-using-authorization-header.html
   def sign(
         access_key,
         secret_key,
@@ -41,6 +41,7 @@ defmodule AWSAuth.AuthorizationHeader do
     headers =
       headers
       |> AWSAuth.Utils.normalize_headers()
+      |> maybe_drop_unsigned_payload_header(payload, uri.scheme)
       |> Map.drop(["x-amz-security-token", "x-amz-s3session-token"])
       |> Map.put_new("host", AWSAuth.Utils.host_header(uri))
 
@@ -173,6 +174,11 @@ defmodule AWSAuth.AuthorizationHeader do
 
     Map.put(headers, "x-amz-region-set", value)
   end
+
+  defp maybe_drop_unsigned_payload_header(headers, :unsigned, _scheme), do: headers
+
+  defp maybe_drop_unsigned_payload_header(headers, _payload, scheme),
+    do: AWSAuth.Utils.drop_unsigned_payload_header(headers, scheme)
 
   defp hashed_payload(:unsigned, _signature_version), do: :unsigned
 

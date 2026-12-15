@@ -1,3 +1,40 @@
+## Unreleased
+
+### Behavior change
+
+- In 1.9.1, Req could send an in-memory body unsigned over a non-HTTPS URL
+  with `payload: :unsigned` or an `UNSIGNED-PAYLOAD` checksum header.
+  Req now hashes and signs in-memory bodies on non-HTTPS URLs even when either
+  is supplied. Use HTTPS to send an in-memory body unsigned. See
+  [S3 authorization-header payload signing](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-auth-using-authorization-header.html).
+
+- Before, SigV4 and SigV4a signed `baggage`, `traceparent`, and `tracestate`
+  when present. After, both signers exclude these headers from the signature
+  and keep them in outgoing requests.
+  See [botocore's default unsigned headers](https://github.com/boto/botocore/commit/a3f0421189).
+
+- Before, endpoint detection missed European Sovereign Cloud hosts and accepted
+  `eusc-` Regions under the commercial AWS DNS suffix. After, endpoint detection
+  recognizes `amazonaws.eu` and `api.amazonwebservices.eu` for `eusc-` Regions and
+  rejects a mismatch between the Region and the partition suffix.
+  See [botocore's AWS partition DNS data](https://github.com/boto/botocore/blob/a6d782aa7e/botocore/data/partitions.json).
+
+### Changed
+
+- The optional Mint requirement is now `>= 1.12.1 and < 2.0.0` (was
+  `>= 1.12.0`). Mint 1.12.0
+  raised a `MatchError` on every HTTPS connection that used the default trust
+  store when the operating system's store held a certificate OTP cannot decode
+  as a plain certificate, as the macOS System keychain can; 1.12.1 leaves such
+  certificates out of the trust anchors.
+
+### Documentation
+
+- Update the S3 authentication references following the June 2026 move to the
+  S3 Developer Guide.
+  [Authorization header](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-auth-using-authorization-header.html),
+  [Query parameters](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html).
+
 ## [1.9.1] - 2026-12-14
 
 ### Security

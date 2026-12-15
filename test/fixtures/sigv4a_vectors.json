@@ -146,6 +146,27 @@
       "query_signature": "3045022100e1e03fa80218cb464404dc4badbdf443f5f5bb504840a2b3803565a28be0388d022063399d4fb8b974906e87a8d67bf7e95334d9dc620817ef92eb2bc6affb1c6a10"
     },
     {
+      "id": "get-header-value-tab",
+      "method": "GET",
+      "url": "https://example.amazonaws.com/",
+      "service": "service",
+      "region_set": "us-east-1",
+      "timestamp": "20150830T123600Z",
+      "expires_in": 3600,
+      "apply_checksum_header": false,
+      "headers": [
+        ["My-Header1", "value1\tvalue2"],
+        ["My-Header2", "\"a\t\tb \t c\""]
+      ],
+      "body": "",
+      "header_canonical_request": "GET\n/\n\nhost:example.amazonaws.com\nmy-header1:value1 value2\nmy-header2:\"a b c\"\nx-amz-date:20150830T123600Z\nx-amz-region-set:us-east-1\n\nhost;my-header1;my-header2;x-amz-date;x-amz-region-set\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "header_string_to_sign": "AWS4-ECDSA-P256-SHA256\n20150830T123600Z\n20150830/service/aws4_request\nd3169450db76103d227254c2864725b2ec3af7661565fc4c7bceb32a1e43deb7",
+      "header_signature": "3046022100f2ca7c96727a78afaa967ac94102f0011bb7028d7b2b6af7441a30f89193ef6d022100bf185f6b89335a07f007b586e261e035cd82bf478bff0fbc415881a80e188448",
+      "query_canonical_request": "GET\n/\nX-Amz-Algorithm=AWS4-ECDSA-P256-SHA256&X-Amz-Credential=AKIDEXAMPLE%2F20150830%2Fservice%2Faws4_request&X-Amz-Date=20150830T123600Z&X-Amz-Expires=3600&X-Amz-Region-Set=us-east-1&X-Amz-SignedHeaders=host%3Bmy-header1%3Bmy-header2\nhost:example.amazonaws.com\nmy-header1:value1 value2\nmy-header2:\"a b c\"\n\nhost;my-header1;my-header2\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "query_string_to_sign": "AWS4-ECDSA-P256-SHA256\n20150830T123600Z\n20150830/service/aws4_request\n9658ec4bcf7bf11cdecbf486f3b53bdd7abe6ce9d0e9fdf3262ebc029e6cbe44",
+      "query_signature": "3045022077ae684d807008b2fae56d645247c5086b800ac3e0134ecf1d6e199a16a75e31022100e501c38f39e15917448621d26a4be26716acc71c20082ee8ef6118d7a7bd6b16"
+    },
+    {
       "id": "get-header-value-trim",
       "method": "GET",
       "url": "https://example.amazonaws.com/",

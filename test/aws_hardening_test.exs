@@ -985,34 +985,142 @@ defmodule AWSAuth.HardeningTest do
     end
   end
 
-  describe "Req streaming bodies" do
-    defp streaming_request(url, attach_opts) do
+  describe "Req request bodies" do
+    defp body_request(url, body, headers, attach_opts) do
       Req.new(
         adapter: CaptureAdapter,
         method: :put,
         url: url,
-        body: Stream.map(["a", "b"], & &1),
-        headers: %{"content-length" => "2"}
+        body: body,
+        headers: headers
       )
       |> Req.Request.put_private(:capture_test_pid, self())
       |> AWSReq.attach([credentials: @creds, service: "s3"] ++ attach_opts)
       |> Req.request!()
     end
 
-    test "https signs a streamed body as UNSIGNED-PAYLOAD" do
-      streaming_request("https://b.s3.us-east-1.amazonaws.com/key", [])
+    test "non-HTTPS signs in-memory bodies even with payload: :unsigned" do
+      for {scheme, version, body} <- [
+            {"http", :sigv4, "ab"},
+            {"http", :sigv4a, ["a", [?b]]},
+            {"ws", :sigv4, "ab"}
+          ] do
+        headers = %{"x-amz-content-sha256" => "UNSIGNED-PAYLOAD"}
+
+        body_request("#{scheme}://localhost:9000/b/key", body, headers,
+          payload: :unsigned,
+          signature_version: version
+        )
+
+        assert_receive {:captured_request, request}
+        assert request.body == body
+
+        assert Req.Request.get_header(request, "x-amz-content-sha256") == [
+                 "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"
+               ]
+
+        assert [authorization] = Req.Request.get_header(request, "authorization")
+        assert authorization =~ "x-amz-content-sha256"
+      end
+    end
+
+    test "HTTPS honors payload: :unsigned for an in-memory body" do
+      body_request("https://b.s3.us-east-1.amazonaws.com/key", "ab", %{}, payload: :unsigned)
+
       assert_receive {:captured_request, request}
       assert Req.Request.get_header(request, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
     end
 
-    test "plain http raises unless payload: :unsigned is given" do
-      assert_raise ArgumentError, ~r/pass payload: :unsigned/, fn ->
-        streaming_request("http://localhost:9000/b/key", [])
-      end
+    test "https signs a streamed body as UNSIGNED-PAYLOAD" do
+      stream = Stream.map(["a", "b"], & &1)
 
-      streaming_request("http://localhost:9000/b/key", payload: :unsigned)
+      body_request(
+        "https://b.s3.us-east-1.amazonaws.com/key",
+        stream,
+        %{"content-length" => "2"},
+        []
+      )
+
       assert_receive {:captured_request, request}
       assert Req.Request.get_header(request, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
+    end
+
+    test "plain HTTP sends a stream with explicit payload: :unsigned" do
+      stream = Stream.map(["a", "b"], & &1)
+      url = "http://localhost:9000/b/key"
+      headers = %{"content-length" => "2"}
+
+      body_request(url, stream, headers, payload: :unsigned)
+      assert_receive {:captured_request, request}
+      assert request.body == stream
+      assert Req.Request.get_header(request, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
+
+      body_request(url, stream, Map.put(headers, "x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+        payload: :unsigned,
+        apply_checksum_header: false
+      )
+
+      assert_receive {:captured_request, request}
+      assert Req.Request.get_header(request, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
+    end
+
+    test "plain HTTP rejects a stream before reading or sending it without payload: :unsigned" do
+      stream =
+        Stream.map(["ab"], fn chunk ->
+          send(self(), :read_body)
+          chunk
+        end)
+
+      assert_raise ArgumentError,
+                   ~r/pass payload: :unsigned to send the body unsigned, or use AWSAuth.S3Chunked to sign it chunk by chunk/,
+                   fn ->
+                     body_request(
+                       "http://localhost:9000/b/key",
+                       stream,
+                       %{"content-length" => "2"},
+                       []
+                     )
+                   end
+
+      refute_received :read_body
+      refute_received {:captured_request, _}
+    end
+  end
+
+  describe "non-HTTPS authorization header payloads" do
+    test "accepts :unsigned when the direct API has no body to hash" do
+      signed =
+        AWSAuth.sign_authorization_header(@creds, "PUT", "http://localhost:9000/b/key", "s3",
+          payload: :unsigned,
+          apply_checksum_header: true,
+          return_format: :map,
+          timestamp: @time
+        )
+
+      assert signed["x-amz-content-sha256"] == "UNSIGNED-PAYLOAD"
+    end
+
+    test "discards a stale UNSIGNED-PAYLOAD checksum and signs the supplied body" do
+      url = "http://localhost:9000/b/key"
+
+      for apply_checksum_header <- [true, false] do
+        opts = [
+          apply_checksum_header: apply_checksum_header,
+          payload: "ab",
+          return_format: :map,
+          timestamp: @time
+        ]
+
+        expected = AWSAuth.sign_authorization_header(@creds, "PUT", url, "s3", opts)
+
+        assert AWSAuth.sign_authorization_header(
+                 @creds,
+                 "PUT",
+                 url,
+                 "s3",
+                 Keyword.put(opts, :headers, %{"X-Amz-Content-Sha256" => "UNSIGNED-PAYLOAD"})
+               ) == expected
+      end
     end
   end
 end

@@ -503,6 +503,43 @@ defmodule AWSAuth.NewAPITest do
 
       assert signed_headers == "host;x-amz-meta-keep"
     end
+
+    for version <- [:sigv4, :sigv4a] do
+      test "#{version} forwards W3C tracing headers and excludes them from both signatures",
+           %{creds: creds} do
+        url = "https://s3.us-east-1.amazonaws.com/bucket/key"
+
+        trace_headers = [
+          {"Baggage", "test=value"},
+          {"Traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"},
+          {"Tracestate", "vendor=state"}
+        ]
+
+        opts = [
+          headers: [{"x-amz-meta-keep", "1"} | trace_headers],
+          signature_version: unquote(version)
+        ]
+
+        headers = AWSAuth.sign_authorization_header(creds, "GET", url, "s3", opts)
+        authorization = List.keyfind!(headers, "authorization", 0) |> elem(1)
+        [_, header_names] = Regex.run(~r/SignedHeaders=([^,]+)/, authorization)
+        header_names = String.split(header_names, ";")
+
+        signed_url = AWSAuth.sign_url(creds, "GET", url, "s3", opts)
+        query = signed_url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+        query_names = String.split(query["X-Amz-SignedHeaders"], ";")
+
+        assert "x-amz-meta-keep" in header_names
+        assert "x-amz-meta-keep" in query_names
+
+        for {name, value} <- trace_headers do
+          name = String.downcase(name)
+          assert {name, value} in headers
+          refute name in header_names
+          refute name in query_names
+        end
+      end
+    end
   end
 
   describe "region resolution precedence (D1)" do

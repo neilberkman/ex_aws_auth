@@ -16,7 +16,7 @@ defmodule AWSAuth.QueryParameters do
     "x-amz-s3session-token"
   ]
 
-  # http://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
+  # https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html
   def sign(
         access_key,
         secret_key,

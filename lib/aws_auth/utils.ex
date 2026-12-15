@@ -3,12 +3,15 @@ defmodule AWSAuth.Utils do
 
   @s3_signing_names ["s3", "s3-outposts", "s3-object-lambda", "s3express"]
   @default_unsigned_headers [
+    "baggage",
     "connection",
     "expect",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
     "te",
+    "traceparent",
+    "tracestate",
     "trailer",
     "transfer-encoding",
     "upgrade",
@@ -284,6 +287,16 @@ defmodule AWSAuth.Utils do
   end
 
   defp normalize_entry_value(value, name), do: normalize_header_value(value, name)
+
+  @doc false
+  def drop_unsigned_payload_header(%{"x-amz-content-sha256" => value} = headers, scheme)
+      when scheme != "https" do
+    if normalize_entry_value(value, "x-amz-content-sha256") == "UNSIGNED-PAYLOAD",
+      do: Map.delete(headers, "x-amz-content-sha256"),
+      else: headers
+  end
+
+  def drop_unsigned_payload_header(headers, _scheme), do: headers
 
   @doc """
   Splits normalized headers into `{to_sign, passthrough}` maps based on the
@@ -610,10 +623,18 @@ defmodule AWSAuth.Utils do
 
   defp parse_aws_host(host) do
     case aws_endpoint_parts(String.split(host, ".")) do
-      {:ok, partition, endpoint_parts} -> parse_aws_endpoint(endpoint_parts, partition)
-      :error -> {nil, nil}
+      {:ok, partition, endpoint_parts} ->
+        {_, region} = endpoint = parse_aws_endpoint(endpoint_parts, partition)
+        if eusc_partition_matches_region?(partition, region), do: endpoint, else: {nil, nil}
+
+      :error ->
+        {nil, nil}
     end
   end
+
+  defp eusc_partition_matches_region?(_partition, nil), do: true
+  defp eusc_partition_matches_region?(partition, "eusc-" <> _region), do: partition == :aws_eusc
+  defp eusc_partition_matches_region?(partition, _region), do: partition != :aws_eusc
 
   defp aws_endpoint_parts(parts) do
     case Enum.reverse(parts) do
@@ -623,11 +644,17 @@ defmodule AWSAuth.Utils do
       ["cn", "com", "amazonaws" | reversed_endpoint] ->
         {:ok, :aws_cn, Enum.reverse(reversed_endpoint)}
 
+      ["eu", "amazonaws" | reversed_endpoint] ->
+        {:ok, :aws_eusc, Enum.reverse(reversed_endpoint)}
+
       ["aws", "api" | reversed_endpoint] ->
         {:ok, :aws, Enum.reverse(reversed_endpoint)}
 
       ["cn", "com", "amazonwebservices", "api" | reversed_endpoint] ->
         {:ok, :aws_cn, Enum.reverse(reversed_endpoint)}
+
+      ["eu", "amazonwebservices", "api" | reversed_endpoint] ->
+        {:ok, :aws_eusc, Enum.reverse(reversed_endpoint)}
 
       _other ->
         :error

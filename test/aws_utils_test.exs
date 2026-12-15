@@ -261,7 +261,11 @@ defmodule AWSAuth.UtilsTest do
       {"https://bucket.s3.us-west-2.amazonaws.com/k", {"s3", "us-west-2"}},
       {"https://s3.us-west-2.amazonaws.com/bucket/k", {"s3", "us-west-2"}},
       {"https://bucket.s3.us-gov-west-1.amazonaws.com/k", {"s3", "us-gov-west-1"}},
-      {"https://bucket.s3.eusc-de-east-1.amazonaws.com/k", {"s3", "eusc-de-east-1"}},
+      {"https://bucket.s3.eusc-de-east-1.amazonaws.eu/k", {"s3", "eusc-de-east-1"}},
+      {"https://s3.eusc-de-east-1.amazonaws.eu/bucket/k", {"s3", "eusc-de-east-1"}},
+      {"https://bucket.s3.dualstack.eusc-de-east-1.amazonaws.eu/k", {"s3", "eusc-de-east-1"}},
+      {"https://s3-fips.dualstack.eusc-de-east-1.amazonaws.eu/bucket/k",
+       {"s3", "eusc-de-east-1"}},
       # Legacy global and legacy hyphenated regional
       {"https://s3.amazonaws.com/bucket/k", {"s3", "us-east-1"}},
       {"https://bucket.s3.amazonaws.com/k", {"s3", "us-east-1"}},
@@ -320,6 +324,25 @@ defmodule AWSAuth.UtilsTest do
     for {url, expected} <- cases do
       assert AWSAuth.Utils.parse_aws_url(url) == expected, "mismatch for #{url}"
     end
+  end
+
+  test "parse_aws_url/1 recognizes regional European Sovereign Cloud API endpoints" do
+    for host <- [
+          "sts.eusc-de-east-1.amazonaws.eu",
+          "sts.eusc-de-east-1.api.amazonwebservices.eu"
+        ] do
+      assert AWSAuth.Utils.parse_aws_url("https://#{host}/") == {"sts", "eusc-de-east-1"}
+    end
+  end
+
+  test "parse_aws_url/1 rejects a European Sovereign Cloud Region with the commercial suffix" do
+    assert AWSAuth.Utils.parse_aws_url("https://bucket.s3.eusc-de-east-1.amazonaws.com/k") ==
+             {nil, nil}
+  end
+
+  test "parse_aws_url/1 rejects a commercial Region with a European Sovereign Cloud suffix" do
+    assert AWSAuth.Utils.parse_aws_url("https://bucket.s3.us-east-1.amazonaws.eu/k") ==
+             {nil, nil}
   end
 
   test "parse_aws_url/1 uses botocore endpoint-prefix table and strips -fips" do

@@ -190,6 +190,76 @@ defmodule AWSAuth.SigV4VectorsTest do
     end
   end
 
+  describe "smithy-rs get-header-value-tab" do
+    @tab_url "https://example.amazonaws.com/"
+    @tab_creds %{@creds | secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
+    @tab_opts [
+      headers: [{"My-Header1", "value1\tvalue2"}, {"My-Header2", "\"a\t\tb \t c\""}],
+      timestamp: ~N[2015-08-30 12:36:00]
+    ]
+
+    test "matches the SigV4 authorization header signature" do
+      headers =
+        AWSAuth.sign_authorization_header(
+          @tab_creds,
+          "GET",
+          @tab_url,
+          "service",
+          @tab_opts ++ [apply_checksum_header: false, return_format: :map]
+        )
+
+      assert extract_header_signature(headers["authorization"]) ==
+               "a984970e5d1a532253453b51f6266a85c1252872f97e77064ced72a0d0f7cf3f"
+    end
+
+    test "matches the SigV4 presigned query signature" do
+      url =
+        AWSAuth.sign_url(@tab_creds, "GET", @tab_url, "service", @tab_opts ++ [expires_in: 3600])
+
+      query = url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+
+      assert query["X-Amz-Signature"] ==
+               "17999c61161a05375f15e5b55b643fe0b4083c78cd7d964130df3c02f93de1ab"
+    end
+  end
+
+  describe "AWS SDK for Go canonical query ordering" do
+    for {name, raw, expected} <- [
+          {"repeated key with slash before hyphen", "k=a%2Fb&k=a-b", "k=a%2Fb&k=a-b"},
+          {"repeated key with hyphen before slash", "k=a-b&k=a%2Fb", "k=a%2Fb&k=a-b"},
+          {"repeated key with shared value prefix",
+           "filter%5B%5D=team%2Fgroup%2F1&filter%5B%5D=team-scout%2Fgroup%2F1",
+           "filter%5B%5D=team%2Fgroup%2F1&filter%5B%5D=team-scout%2Fgroup%2F1"},
+          {"keys sort by encoded form", "a=1&%C3%A9=2", "%C3%A9=2&a=1"},
+          {"values already in order", "k=alpha&k=zeta", "k=alpha&k=zeta"},
+          {"repeated values sort within a key", "a=2&a=1&b=1", "a=1&a=2&b=1"},
+          {"space encodes to %20", "k=a+b", "k=a%20b"},
+          {"literal plus is escaped", "k=a%2Bb", "k=a%2Bb"}
+        ] do
+      test name do
+        raw = unquote(raw)
+        expected = unquote(expected)
+
+        assert AWSAuth.Utils.canonical_query_string(URI.query_decoder(raw)) == expected
+
+        url =
+          AWSAuth.sign_url(@creds, "GET", "https://example.amazonaws.com/?#{raw}", "service",
+            timestamp: @timestamp
+          )
+
+        wire_params =
+          url
+          |> URI.parse()
+          |> Map.fetch!(:query)
+          |> String.split("&")
+          |> Enum.reject(&String.starts_with?(&1, "X-Amz-"))
+          |> Enum.join("&")
+
+        assert wire_params == expected
+      end
+    end
+  end
+
   describe "canonical request fragments" do
     test "path_norm_api normalizes dot segments and empty segments for non-S3" do
       for {raw_path, expected} <- @fixture["fragments"]["path_norm_api"] do

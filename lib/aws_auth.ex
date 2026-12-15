@@ -302,7 +302,7 @@ defmodule AWSAuth do
     * `service` - AWS service name (e.g., "s3", "bedrock"). Can be `nil` to auto-detect from URL.
     * `opts` - Keyword list of options:
       * `:headers` - Request headers as map or `{name, value}` list (default: `%{}`)
-      * `:payload` - Request body (default: `""`), `:unsigned` for streaming
+      * `:payload` - Request body (default: `""`), `:unsigned` for unsigned
         uploads, or `:streaming_events` to seed an event-stream request
         (`x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-EVENTS`; see `AWSAuth.EventStream`)
       * `:timestamp` - `NaiveDateTime` for signing (default: current time)
@@ -430,11 +430,15 @@ defmodule AWSAuth do
   `headers` (optional. defaults to `Map.new`): The headers that will be used in the request. Used for signing the request.
   For signing, host is the only one required unless using any other x-amx-* headers.
   If host is present here, it will override using the host in the url to attempt signing.
-  Same goes for the x-amz-content-sha256 headers
+  A caller-supplied x-amz-content-sha256 header overrides the generated checksum.
+  For non-HTTPS URLs, the signer discards an `UNSIGNED-PAYLOAD` value unless
+  the caller passes `payload: :unsigned`.
   If only the host and x-amz-content-sha256 headers are needed, then you don't have to supply it and the host from the url will be used and
   the payload will be hashed to get the x-amz-content-sha256 header.
 
   `payload` (optional. defaults to `""`): The contents of the payload if there is one.
+  Pass `:unsigned` to omit the payload hash. Over plain HTTP, an unsigned payload
+  has no integrity protection. If you hold the body in memory, pass it as the payload.
 
   `request_time` (optional): NaiveDateTime for the request timestamp. Defaults to current time.
 
