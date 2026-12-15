@@ -20,10 +20,6 @@ defmodule AWSAuth.AuthorizationHeader do
     uri = URI.parse(url)
     AWSAuth.Utils.validate_host!(uri)
 
-    if payload == :unsigned and uri.scheme != "https" do
-      raise ArgumentError, "payload: :unsigned requires HTTPS; pass the request body as :payload"
-    end
-
     params =
       case uri.query do
         nil -> []
@@ -45,7 +41,7 @@ defmodule AWSAuth.AuthorizationHeader do
     headers =
       headers
       |> AWSAuth.Utils.normalize_headers()
-      |> AWSAuth.Utils.drop_unsigned_payload_header(uri.scheme)
+      |> maybe_drop_unsigned_payload_header(payload, uri.scheme)
       |> Map.drop(["x-amz-security-token", "x-amz-s3session-token"])
       |> Map.put_new("host", AWSAuth.Utils.host_header(uri))
 
@@ -178,6 +174,11 @@ defmodule AWSAuth.AuthorizationHeader do
 
     Map.put(headers, "x-amz-region-set", value)
   end
+
+  defp maybe_drop_unsigned_payload_header(headers, :unsigned, _scheme), do: headers
+
+  defp maybe_drop_unsigned_payload_header(headers, _payload, scheme),
+    do: AWSAuth.Utils.drop_unsigned_payload_header(headers, scheme)
 
   defp hashed_payload(:unsigned, _signature_version), do: :unsigned
 

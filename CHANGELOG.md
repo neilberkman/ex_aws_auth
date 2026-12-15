@@ -2,15 +2,11 @@
 
 ### Behavior change
 
-- Before, Req honored `payload: :unsigned` on non-HTTPS URLs for both in-memory
-  and streamed bodies, and the authorization-header API accepted the unsigned
-  marker. After, Req hashes and signs in-memory bodies on those URLs even with
-  that option, rejects streams it cannot rewind, and the authorization-header
-  API requires the body in place of `:unsigned`. The signer replaces a stale
-  `UNSIGNED-PAYLOAD` checksum header with the body hash when adding checksums.
-  Use HTTPS to retain unsigned uploads. See
-  [botocore payload signing](https://github.com/boto/botocore/commit/93b6a9e480)
-  and [AWS SDK for Java, Use HTTPS endpoints](https://github.com/aws/aws-sdk-java-v2/blob/d393f16676/docs/BestPractices.md#use-https-endpoints).
+- In 1.9.1, Req could send an in-memory body unsigned over a non-HTTPS URL
+  with `payload: :unsigned` or an `UNSIGNED-PAYLOAD` checksum header.
+  Req now hashes and signs in-memory bodies on non-HTTPS URLs even when either
+  is supplied. Use HTTPS to send an in-memory body unsigned. See
+  [S3 authorization-header payload signing](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-auth-using-authorization-header.html).
 
 - Before, SigV4 and SigV4a signed `baggage`, `traceparent`, and `tracestate`
   when present. After, both signers exclude these headers from the signature

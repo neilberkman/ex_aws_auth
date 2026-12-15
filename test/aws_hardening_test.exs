@@ -1005,7 +1005,9 @@ defmodule AWSAuth.HardeningTest do
             {"http", :sigv4a, ["a", [?b]]},
             {"ws", :sigv4, "ab"}
           ] do
-        body_request("#{scheme}://localhost:9000/b/key", body, %{},
+        headers = %{"x-amz-content-sha256" => "UNSIGNED-PAYLOAD"}
+
+        body_request("#{scheme}://localhost:9000/b/key", body, headers,
           payload: :unsigned,
           signature_version: version
         )
@@ -1043,32 +1045,59 @@ defmodule AWSAuth.HardeningTest do
       assert Req.Request.get_header(request, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
     end
 
-    test "plain HTTP rejects a stream before reading or sending it even with payload: :unsigned" do
+    test "plain HTTP sends a stream with explicit payload: :unsigned" do
+      stream = Stream.map(["a", "b"], & &1)
+      url = "http://localhost:9000/b/key"
+      headers = %{"content-length" => "2"}
+
+      body_request(url, stream, headers, payload: :unsigned)
+      assert_receive {:captured_request, request}
+      assert request.body == stream
+      assert Req.Request.get_header(request, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
+
+      body_request(url, stream, Map.put(headers, "x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+        payload: :unsigned,
+        apply_checksum_header: false
+      )
+
+      assert_receive {:captured_request, request}
+      assert Req.Request.get_header(request, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
+    end
+
+    test "plain HTTP rejects a stream before reading or sending it without payload: :unsigned" do
       stream =
         Stream.map(["ab"], fn chunk ->
           send(self(), :read_body)
           chunk
         end)
 
-      for opts <- [[payload: :unsigned], []] do
-        assert_raise ArgumentError, ~r/cannot rewind/, fn ->
-          body_request("http://localhost:9000/b/key", stream, %{"content-length" => "2"}, opts)
-        end
+      assert_raise ArgumentError,
+                   ~r/pass payload: :unsigned to send the body unsigned, or use AWSAuth.S3Chunked to sign it chunk by chunk/,
+                   fn ->
+                     body_request(
+                       "http://localhost:9000/b/key",
+                       stream,
+                       %{"content-length" => "2"},
+                       []
+                     )
+                   end
 
-        refute_received :read_body
-        refute_received {:captured_request, _}
-      end
+      refute_received :read_body
+      refute_received {:captured_request, _}
     end
   end
 
   describe "non-HTTPS authorization header payloads" do
-    test "rejects :unsigned when the direct API has no body to hash" do
-      assert_raise ArgumentError, ~r/pass the request body/, fn ->
+    test "accepts :unsigned when the direct API has no body to hash" do
+      signed =
         AWSAuth.sign_authorization_header(@creds, "PUT", "http://localhost:9000/b/key", "s3",
           payload: :unsigned,
+          apply_checksum_header: true,
+          return_format: :map,
           timestamp: @time
         )
-      end
+
+      assert signed["x-amz-content-sha256"] == "UNSIGNED-PAYLOAD"
     end
 
     test "discards a stale UNSIGNED-PAYLOAD checksum and signs the supplied body" do
