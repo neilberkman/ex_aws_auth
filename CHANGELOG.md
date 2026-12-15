@@ -17,6 +17,12 @@
   and keep them in outgoing requests.
   See [botocore's default unsigned headers](https://github.com/boto/botocore/commit/a3f0421189).
 
+- Before, endpoint detection missed European Sovereign Cloud hosts and accepted
+  `eusc-` Regions under the commercial AWS DNS suffix. After, endpoint detection
+  recognizes `amazonaws.eu` and `api.amazonwebservices.eu` for `eusc-` Regions and
+  rejects a mismatch between the Region and the partition suffix.
+  See [botocore's AWS partition DNS data](https://github.com/boto/botocore/blob/a6d782aa7e/botocore/data/partitions.json).
+
 ### Changed
 
 - The optional Mint requirement is now `>= 1.12.1 and < 2.0.0` (was
