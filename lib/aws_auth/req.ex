@@ -180,6 +180,23 @@ if Code.ensure_loaded?(Req.Request) do
       raise ArgumentError, "expected options to be a keyword list"
     end
 
+    # Header names the signer regenerates on this pass. Across an origin change
+    # the previous origin's `host` goes too. A streamed body that the caller
+    # sends unsigned over plain HTTP keeps its own `UNSIGNED-PAYLOAD` header.
+    defp headers_to_replace(_req, _payload, true, prev_generated),
+      do: @credential_headers ++ ["host" | prev_generated]
+
+    defp headers_to_replace(req, payload, false, prev_generated) do
+      if keeps_unsigned_payload_header?(req, payload),
+        do: List.delete(@credential_headers, "x-amz-content-sha256") ++ prev_generated,
+        else: @credential_headers ++ prev_generated
+    end
+
+    defp keeps_unsigned_payload_header?(req, payload) do
+      req.url.scheme != "https" and payload == :unsigned and
+        Req.Request.get_header(req, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
+    end
+
     defp sign_request(req, credentials, service, explicit_region, payload_opt, signing_opts) do
       prev_generated = Req.Request.get_private(req, :aws_sigv4_generated, [])
       current_origin = request_origin(req.url)
@@ -211,20 +228,7 @@ if Code.ensure_loaded?(Req.Request) do
         url = URI.to_string(req.url)
         payload = resolve_payload!(req.body, req.headers, payload_opt, req.url.scheme)
 
-        names_to_drop =
-          if origin_changed? do
-            @credential_headers ++ ["host" | prev_generated]
-          else
-            credential_headers =
-              if req.url.scheme != "https" and payload == :unsigned and
-                   Req.Request.get_header(req, "x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"] do
-                List.delete(@credential_headers, "x-amz-content-sha256")
-              else
-                @credential_headers
-              end
-
-            credential_headers ++ prev_generated
-          end
+        names_to_drop = headers_to_replace(req, payload, origin_changed?, prev_generated)
 
         caller_headers =
           req.headers
