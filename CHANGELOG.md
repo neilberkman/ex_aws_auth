@@ -1,5 +1,17 @@
 ## Unreleased
 
+### Behavior change
+
+- Before, Req honored `payload: :unsigned` on non-HTTPS URLs for both in-memory
+  and streamed bodies, and the authorization-header API accepted the unsigned
+  marker. After, Req hashes and signs in-memory bodies on those URLs even with
+  that option, rejects streams it cannot rewind, and the authorization-header
+  API requires the body in place of `:unsigned`. The signer replaces a stale
+  `UNSIGNED-PAYLOAD` checksum header with the body hash when adding checksums.
+  Use HTTPS to retain unsigned uploads. See
+  [botocore payload signing](https://github.com/boto/botocore/commit/93b6a9e480)
+  and [AWS SDK for Java, Use HTTPS endpoints](https://github.com/aws/aws-sdk-java-v2/blob/d393f16676/docs/BestPractices.md#use-https-endpoints).
+
 ### Changed
 
 - The optional Mint requirement is now `>= 1.12.1 and < 2.0.0` (was

@@ -285,6 +285,16 @@ defmodule AWSAuth.Utils do
 
   defp normalize_entry_value(value, name), do: normalize_header_value(value, name)
 
+  @doc false
+  def drop_unsigned_payload_header(%{"x-amz-content-sha256" => value} = headers, scheme)
+      when scheme != "https" do
+    if normalize_entry_value(value, "x-amz-content-sha256") == "UNSIGNED-PAYLOAD",
+      do: Map.delete(headers, "x-amz-content-sha256"),
+      else: headers
+  end
+
+  def drop_unsigned_payload_header(headers, _scheme), do: headers
+
   @doc """
   Splits normalized headers into `{to_sign, passthrough}` maps based on the
   default unsignable headers (`botocore.auth.SIGNED_HEADERS_BLACKLIST`) and
