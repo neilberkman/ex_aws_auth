@@ -32,6 +32,13 @@
   as a plain certificate, as the macOS System keychain can; 1.12.1 leaves such
   certificates out of the trust anchors.
 
+### Documentation
+
+- Update the S3 authentication references following the June 2026 move to the
+  S3 Developer Guide.
+  [Authorization header](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-auth-using-authorization-header.html),
+  [Query parameters](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html).
+
 ## [1.9.1] - 2026-12-14
 
 ### Security

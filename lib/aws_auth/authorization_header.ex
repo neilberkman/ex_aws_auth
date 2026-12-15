@@ -1,7 +1,7 @@
 defmodule AWSAuth.AuthorizationHeader do
   @moduledoc false
 
-  # http://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html
+  # https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-auth-using-authorization-header.html
   def sign(
         access_key,
         secret_key,
