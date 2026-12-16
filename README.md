@@ -25,7 +25,7 @@ Add `ex_aws_auth` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_aws_auth, "~> 1.9"},
+    {:ex_aws_auth, "~> 1.10"},
     {:req, "~> 0.7"}  # Optional, for Req plugin
   ]
 end

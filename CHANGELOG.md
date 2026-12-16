@@ -1,4 +1,4 @@
-## Unreleased
+## [1.10.0] - 2026-12-16
 
 ### Behavior change
 
